@@ -1,0 +1,4 @@
+#include "resource.h"
+
+IDI_TUFF_VIEWER ICON "viewer.ico"
+IDI_TUFF_PROJECTION ICON "projection.ico"

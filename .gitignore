@@ -1,0 +1,10 @@
+/build*/
+/release/
+*.jar
+*.litematic
+*.schem
+*.nbt
+*.pyc
+__pycache__/
+*.user
+.vs/

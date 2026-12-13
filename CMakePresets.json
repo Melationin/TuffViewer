@@ -1,0 +1,19 @@
+{
+  "version": 3,
+  "configurePresets": [{
+    "name": "gcc-release",
+    "generator": "Ninja",
+    "binaryDir": "${sourceDir}/build-gcc",
+    "cacheVariables": {
+      "CMAKE_CXX_COMPILER": "g++",
+      "CMAKE_C_COMPILER": "gcc",
+      "CMAKE_BUILD_TYPE": "Release"
+    }
+  }],
+  "buildPresets": [{
+    "name": "gcc-release",
+    "configurePreset": "gcc-release",
+    "jobs": 5,
+    "targets": ["tuff_viewer", "TuffThumb", "TuffThumbnail", "MaterialSetup", "tuff_dda_render"]
+  }]
+}

@@ -1,0 +1,64 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=8,local_size_y=8) in;
+layout(std140, set = 0, binding = 0) uniform FrameUniforms {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 frustumPlanes[6];
+    ivec4 camSec;
+    vec4 camFract;
+    vec4 fogColor;
+    vec4 skyZenith;
+    vec4 sunDir;     // xyz = normalized sun dir, w = timeOfDay
+    uvec4 maxDrawsPerPass;
+    uvec4 maxMeshletsPerBin;
+    uvec4 maxCustomDraws;
+    vec4 sliceBounds;
+    vec4 lodParams;  // x = orthoHalfH, y = aspect, z = exposure, w = sunAngularRad
+} ubo;
+
+layout(push_constant) uniform PathTracePC {
+    int minSecX;
+    int minSecY;
+    int minSecZ;
+    uint dimSecX;
+    uint dimSecY;
+    uint dimSecZ;
+    uint maxSteps;
+    uint flags;
+    uint width;
+    uint height;
+    uint ssaa;
+    uint yOffset;
+} pc;
+
+
+layout(std430,set=0,binding=9) writeonly buffer Output { uint outRgba[]; };
+#include "path_output.glsl"
+layout(std430,set=0,binding=12) readonly buffer History { PathPixel pixels[]; };
+
+// Binding 11 is otherwise reserved for the standard DDA profiler.
+layout(std430,set=0,binding=11) buffer OidnImages { uvec2 planes[]; };
+uvec2 half3(vec3 v) {
+    return uvec2(packHalf2x16(v.xy),packHalf2x16(vec2(v.z,0)));
+}
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if (p.x>=pc.width || p.y>=pc.height) return;
+    uint idx=p.x+p.y*pc.width;
+    PathPixel c=pixels[idx];
+    if (pc.maxSteps==0u) {
+        uint n=pc.width*pc.height;
+        planes[idx]=half3(clamp(c.mean.rgb,0.,65504.));
+        if ((pc.flags&32768u)!=0u) return; // the filter retains both guide planes
+        planes[idx+n]=half3(unpackUnorm4x8(c.albedo).rgb);
+        planes[idx+2*n]=half3(unpackSnorm4x8(c.normal).xyz);
+        return;
+    }
+    // Leave the original resolve intact for background, emitters and silhouettes.
+    if (c.depth<=0.0 || c.mean.a<.999) return;
+    uvec2 v=planes[idx];
+    vec3 rgb=vec3(unpackHalf2x16(v.x),unpackHalf2x16(v.y).x);
+    if (!any(isnan(rgb)) && !any(isinf(rgb)))
+        resolvePath(idx,vec4(mix(c.mean.rgb,rgb,float(pc.maxSteps)*.001),c.mean.a));
+}

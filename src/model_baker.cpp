@@ -999,6 +999,49 @@ uint16_t ModelBaker::getOrRegisterEntitySubTile(std::string_view sheetRelPath,
   return layerIdx;
 }
 
+// A closed shulker box fills one voxel. Flatten the overlapping lid and
+// base into opaque sides so all rendering paths can use the cube fast path.
+std::array<uint16_t, 6> ModelBaker::shulkerBoxFaces(std::string_view name, uint8_t lid) {
+  std::string path = "entity/shulker/shulker";
+  if (name.ends_with("_shulker_box")) {
+    path += "_";
+    path += name.substr(0, name.size() - std::string_view("_shulker_box").size());
+  }
+  std::array<uint16_t, 6> faces{};
+  const auto& sheet = loadEntitySheetCached(path);
+  if (sheet.width < 64 || sheet.height < 64 || sheet.rgba.empty()) {
+    faces.fill(getOrRegisterTexture("block/" + std::string(name)));
+    return faces;
+  }
+  faces[lid] = getOrRegisterEntitySubTile(path, 16, 0, 16, 16, false, "");
+  faces[lid ^ 1] = getOrRegisterEntitySubTile(path, 32, 28, 16, 16, false, "");
+  const auto upper = getOrRegisterEntitySubTile(path, 16, 16, 16, 12, false, "");
+  const auto lower = getOrRegisterEntitySubTile(path, 16, 44, 16, 8, false, "");
+  const auto& top = texCache_.at(texLayerNames_[upper]);
+  const auto& bottom = texCache_.at(texLayerNames_[lower]);
+  for (uint8_t dir = 0; dir < 6; ++dir) {
+    if (dir == lid || dir == (lid ^ 1)) continue;
+    // Orient the seam toward the lid in the shader's per-face UV basis.
+    const int right = int(dot(kCardNormals[lid], kCardRight[dir]));
+    const int down = int(dot(kCardNormals[lid], kCardDown[dir]));
+    const std::string key = path + "/side_" + std::to_string(right) + "_" + std::to_string(down);
+    if (!texCache_.contains(key)) {
+      LoadedTexture side = top;
+      for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) {
+        const int u = down < 0 ? x : down > 0 ? 15 - x : right > 0 ? y : 15 - y;
+        const int v = down < 0 ? y : down > 0 ? 15 - y : right > 0 ? 15 - x : x;
+        const auto* pixel = top.rgba16.data() + 4 * (16 * v + u);
+        if (v >= 12 || (v >= 8 && pixel[3] < 128))
+          pixel = bottom.rgba16.data() + 4 * (16 * (v - 8) + u);
+        std::copy_n(pixel, 4, side.rgba16.data() + 4 * (16 * y + x));
+      }
+      texCache_.emplace(key, std::move(side));
+    }
+    faces[dir] = getOrRegisterTexture(key);
+  }
+  return faces;
+}
+
 bool ModelBaker::tryBakeBlockEntityFallback(
     std::string_view shortName,
     const std::vector<std::pair<std::string, std::string>>& sortedProps,
@@ -2023,7 +2066,14 @@ uint16_t ModelBaker::internBlockState(
 
   // Fallback if JAR is unavailable or blockstate/model lacked elements (e.g. chests, classic beds/signs)
   if (!pureFluid && !hasAnyFace) {
-    if (tryBakeBlockEntityFallback(shortName, sorted, baked, &stateBoxes)) {
+    if (shortName == "shulker_box" || shortName.ends_with("_shulker_box")) {
+      uint8_t lid = 2; // up
+      for (const auto& [prop, value] : sorted) {
+        if (prop == "facing") lid = parseFaceDir(value);
+      }
+      simpleTex = shulkerBoxFaces(shortName, lid < 6 ? lid : 2);
+      simpleCube = simpleOccludes = true;
+    } else if (tryBakeBlockEntityFallback(shortName, sorted, baked, &stateBoxes)) {
       hasAnyFace = !baked.empty();
       simpleCube = false;
     } else if (!bsJson) {

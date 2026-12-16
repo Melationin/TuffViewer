@@ -81,6 +81,7 @@ private:
   uint16_t getOrRegisterTexture(std::string_view texRef, TextureAlphaKind* outAlpha = nullptr);
   const LoadedTexture& loadTextureCached(const std::string& normTexPath);
   const EntitySheet& loadEntitySheetCached(const std::string& sheetRelPath);
+  std::array<uint16_t, 6> shulkerBoxFaces(std::string_view name, uint8_t lid);
   uint16_t getOrRegisterEntitySubTile(std::string_view sheetRelPath,
                                       int rx, int ry, int rw, int rh, bool flipV,
                                       std::string_view fallbackStyle);

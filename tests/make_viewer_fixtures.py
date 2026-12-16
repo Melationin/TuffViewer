@@ -64,6 +64,12 @@ if __name__ == "__main__":
     save("only_entity.nbt", position("size", size) + palette +
          sequence("blocks", []) + sequence("entities", [entity]))
 
+    # A particle-only block model must still fill the view in --framing.
+    shulker = text("Name", "minecraft:white_shulker_box") + compound("Properties", text("facing", "up"))
+    save("single_shulker.nbt", position("size", (1, 1, 1)) +
+         sequence("palette", [shulker + end]) +
+         sequence("blocks", [position("pos", (0, 0, 0)) + tag(3, "state", number(0)) + end]))
+
     # Isolated models for viewer_smoke --closeup. View horses from behind
     # to see the mane seam, and carts diagonally to see both panel layouts.
     for name in ("minecart", "tnt_minecart", "zombie", "husk", "baby", "drowned",

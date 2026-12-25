@@ -65,6 +65,11 @@ class LiveModels {
 
 public:
   const std::vector<LiveEntity>& entities() const {return current;}
+  void primeTnt() {
+    LiveEntity primed{};
+    std::strcpy(primed.type,"tnt");
+    intern(primed);
+  }
   bool dirtyAtlas() const {return needsBake;}
   bool collect(std::vector<LiveEntity>& scratch) {
     if(scratch==current) return false;

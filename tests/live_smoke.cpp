@@ -150,22 +150,29 @@ int wmain(int argc,wchar_t** argv) try {
     const Cell top{31,319,15}, bottom{0,-64,0}, lamp{16,64,0};
     auto* grid=threaded.view();
     const auto initial=grid->blocks;
+    const auto layers=grid->occupiedLayers();
+    const auto* resident=scene.get();
     waitFor(threaded.set(top,"stone"));
     check(grid->at(top) && grid->blocks==initial+1,"new section");
+    check(scene.get()==resident && scene->cfg.lastLayer==23,"new block atlas and top bound");
     waitFor(threaded.set(top,"air"));
     check(!grid->at(top) && grid->blocks==initial,"section emptied");
+    check(grid->occupiedLayers()==layers && scene->cfg.lastLayer==layers.second,"contract after removal");
     // Hold the first pending frame. Neither the tick loop nor writes should
     // need a renderer acknowledgement to make progress.
     threaded.runAt(40);
     threaded.set({15,64,0},"redstone_block");
-    threaded.set(bottom,"stone");
-    threaded.set(bottom,"air");
+    for(int i=0;i<128;++i) {
+      threaded.set(bottom,"stone");
+      threaded.set(bottom,"air");
+    }
     threaded.set(bottom,"stone");
     std::this_thread::sleep_for(220ms);
     threaded.runAt(0);
     waitFor(threaded.step(1));
     auto tick=threaded.info().tick;
     check(tick>=4,"worker blocked by unconsumed frame");
+    check(scene.get()==resident && scene->cfg.firstLayer==0,"bottom bound after frame skip");
     check(grid->at(bottom) && !grid->at(top) && grid->blocks==initial+1,"merged edits and page reuse");
     check(std::string_view(liveState(grid,grid->at(lamp))).find("lit=true")!=std::string_view::npos,
           "threaded cross-chunk lamp");
@@ -184,10 +191,12 @@ int wmain(int argc,wchar_t** argv) try {
         "cross-region power");
   {
     std::unique_ptr<Projection> test;
+    check(boundary.refresh(src,test),"empty entity scene");
+    auto* original=test.get();
     boundary.set({9,201,0},"redstone_block");
     boundary.set({10,201,0},"tnt");
     check(boundary.info().entities==1 && boundary.refresh(src,test),"primed TNT");
-    auto* original=test.get();
+    check(test.get()==original,"first entity keeps GPU");
     Camera close;
     close.pose={10.5,201.5,-6.0,Camera::pi/2,0};
     auto render=[&](bool visible) {
@@ -207,11 +216,18 @@ int wmain(int argc,wchar_t** argv) try {
     boundary.set({10,201,0},"sand");
     boundary.step(4);
     check(boundary.refresh(src,test) && boundary.entities().size()==1,"falling sand");
+    check(test.get()==original,"new mesh without scene replacement");
     auto& sand=boundary.entities().front();
     check(std::string_view(sand.type)=="falling_block" &&
           std::string_view(sand.resource).ends_with("sand"),"falling block type");
     auto falling=render(true);
     check(falling!=render(false),"falling block pixels");
+    // In this scene the sand is now entirely outside the occupied block
+    // layers. Empty-layer skipping must not clip the independent entity pass.
+    auto first=test->cfg.firstLayer;
+    test->cfg.firstLayer=-1;
+    check(render(true)==falling,"bounded and full-height traversal disagree");
+    test->cfg.firstLayer=first;
   }
   LiveSession pending(path(L"scheduled.litematic"),origin,0);
   pending.step(2);
@@ -238,6 +254,7 @@ int wmain(int argc,wchar_t** argv) try {
           image.writeBandRgba(pixels,scene->cfg.height) && image.finish(),"W1 snapshot");
     std::cout<<"W1 regions="<<stats.regions<<" chunks="<<stats.chunks<<" blocks="<<scene->info.nonAirBlocks
              <<" entities="<<stats.entities<<std::endl;
+    auto* initialScene=scene.get();
     const Cell trigger=noWall?Cell{4,87,793}:Cell{2,101,3};
     if(noWall) {
       Camera station;
@@ -283,6 +300,7 @@ int wmain(int argc,wchar_t** argv) try {
     check(peakTnt>0,"no TNT fired");
     check(eater.refresh(src,scene),"W1 changed after startup");
     checkMirror(eater);
+    check(scene.get()==initialScene,"world eater keeps GPU across model changes");
     check(scene->draw(view,1600,900,false,Quality{},false)!=nullptr,"W1 updated render");
     if(noWall) {
       check(scene->entityCount==931 && scene->stats.entityTriangles==931*12,"all TNT cube faces submitted");

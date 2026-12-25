@@ -40,6 +40,7 @@ struct HeadlessSnapshotConfig {
   // Optional grass, foliage and water RGB565 overrides for interactive DDA.
   std::array<uint16_t,3> biomeTint{};
   bool allowPathTracing = false;
+  bool livePreview = false;
   bool rayTracing = false;
   bool hardwareRT = false;
   bool accumulateOnly = false; // PT: update GPU history without presenting or returning RGBA
@@ -66,6 +67,8 @@ struct HeadlessSnapshotConfig {
   uint32_t historySamples = 0;
   float jitterX = 0, jitterY = 0;
   SliceConfig slice{};
+  // Live DDA only. Relative, inclusive Y section range; -1 disables it.
+  int firstLayer=-1, lastLayer=-1;
   std::filesystem::path shaderDir;
   // Opt in at upload. Only draws with a destination use the instrumented shader.
   bool profileStages = false;
@@ -110,6 +113,7 @@ class GpuRaymarch {
   // DDA-only, synchronous preview. Keeps device, atlas and pipelines alive.
   bool patchVoxels(const RaymarchWorldData& world, const std::vector<uint32_t>& cells,
                    const std::vector<uint32_t>& slots, std::string& error);
+  bool replaceModels(const AssetPack& assets, EntityRenderScene* models, std::string& error);
   bool replaceVoxels(const RaymarchWorldData& world, std::string& error);
   // Only for live scenes whose meshes and texture atlas have already been uploaded.
   bool replaceInstances(const std::vector<EntityInstanceGpu>& instances,

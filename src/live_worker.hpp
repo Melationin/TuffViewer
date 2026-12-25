@@ -2,10 +2,9 @@
 #include "live_api.hpp"
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
-#include <deque>
+#include <atomic>
+#include <semaphore>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -68,24 +67,31 @@ class LiveWorker {
   struct Command {Op op; int value; Cell pos; std::string state; uint64_t serial;};
   Live* world;
   LiveCapture capture;
-  std::mutex mutex;
-  std::condition_variable wake;
-  std::deque<Command> commands;
-  std::optional<LiveFrame> output;
-  bool stopping=false;
+  // One UI producer, one simulation consumer. The consumer retires the
+  // previous sentinel only after the producer has linked its successor.
+  struct Node {Command cmd{}; std::atomic<Node*> next{nullptr};};
+  std::unique_ptr<Node> head=std::make_unique<Node>();
+  Node* tail=head.get();
+  std::counting_semaphore<> wake{0};
+  std::atomic<bool> stopping=false, failed=false, published=false;
+  LiveFrame output;
   uint64_t submitted=0;
   std::exception_ptr failure;
   std::thread thread;
 
   uint64_t push(Op op,int value=0,Cell pos={},std::string state={}) {
-    std::lock_guard lock(mutex);
-    if(failure) return submitted;
-    const auto seq=++submitted;
-    if(!commands.empty() && commands.back().op==op && (op==Op::Inspect || op==Op::Rate))
-      commands.pop_back();
-    commands.push_back({op,value,pos,std::move(state),seq});
-    wake.notify_one();
-    return seq;
+    if(failed.load()) return submitted;
+    auto* node=new Node{{op,value,pos,std::move(state),++submitted}};
+    tail->next.store(node,std::memory_order_release);
+    tail=node;
+    wake.release();
+    return submitted;
+  }
+  bool advance() {
+    auto* next=head->next.load(std::memory_order_acquire);
+    if(!next) return false;
+    head.reset(next);
+    return true;
   }
   void run(Cell cursor) try {
     int rate=0;
@@ -95,28 +101,20 @@ class LiveWorker {
     double cost=0;
     std::string error;
     for(;;) {
-      std::unique_lock lock(mutex);
-      auto ready=[&]{return stopping || !commands.empty() || (changed && !output);};
-      if(rate) wake.wait_until(lock,due,ready);
-      else wake.wait(lock,ready);
-      if(stopping) return;
-      if(changed && !output) {
-        lock.unlock();
-        auto frame=capture.capture(world,cursor,false);
-        frame.ack=serial;
-        frame.mspt=cost;
-        frame.error=std::move(error);
+      if(stopping.load()) return;
+      if(changed && !published.load(std::memory_order_acquire)) {
+        output=capture.capture(world,cursor,false);
+        output.ack=serial;
+        output.mspt=cost;
+        output.error=std::move(error);
         error.clear();
-        lock.lock();
-        output.emplace(std::move(frame));
+        published.store(true,std::memory_order_release);
         changed=false;
         continue;
       }
       LiveError e;
-      if(!commands.empty()) {
-        auto cmd=std::move(commands.front());
-        commands.pop_front();
-        lock.unlock();
+      if(advance()) {
+        const auto& cmd=head->cmd;
         serial=cmd.serial;
         changed=true;
         switch(cmd.op) {
@@ -134,29 +132,38 @@ class LiveWorker {
           case Op::Biome: liveHumidity(world,cmd.value); break;
           case Op::Inspect: cursor=cmd.pos; break;
         }
+      } else if(!rate) {
+        wake.acquire();
+        continue;
+      } else if(Clock::now()<due) {
+        // A pending frame never gates the next tick. Only sleep for the
+        // target rate, and wake early for edits or a free snapshot slot.
+        wake.try_acquire_until(due);
+        continue;
       } else {
-        lock.unlock();
         const auto start=Clock::now();
         liveStep(world,1,&e);
         const auto dt=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         cost=cost==0?dt:cost*.9+dt*.1;
         const auto interval=std::chrono::nanoseconds(1000000000/rate);
-        due=std::max(due+interval,Clock::now()-interval*2);
+        // Drop accumulated wall-clock debt on overload, never simulation ticks.
+        due=std::max(due+interval,start);
         changed=true;
       }
       if(e.text[0]) {rate=0;error=e.text;}
     }
   } catch(...) {
-    std::lock_guard lock(mutex);
     failure=std::current_exception();
+    failed.store(true);
   }
 public:
   LiveWorker(Live* sim,LiveCapture state,Cell cursor):world(sim),capture(std::move(state)),
     thread([this,cursor]{run(cursor);}) {}
   ~LiveWorker() {
-    {std::lock_guard lock(mutex);stopping=true;}
-    wake.notify_one();
+    stopping.store(true);
+    wake.release();
     thread.join();
+    while(advance()) {}
   }
   uint64_t rate(int n){return push(Op::Rate,std::clamp(n,0,40));}
   uint64_t step(int n){return push(Op::Step,n);}
@@ -164,12 +171,11 @@ public:
   uint64_t humidity(bool humid){return push(Op::Biome,humid);}
   uint64_t inspect(Cell p){return push(Op::Inspect,0,p);}
   std::optional<LiveFrame> take() {
-    std::lock_guard lock(mutex);
-    if(failure) std::rethrow_exception(failure);
-    if(!output) return {};
+    if(failed.load()) std::rethrow_exception(failure);
+    if(!published.load(std::memory_order_acquire)) return {};
     auto ready=std::move(output);
-    output.reset();
-    wake.notify_one();
+    published.store(false,std::memory_order_release);
+    wake.release();
     return ready;
   }
 };

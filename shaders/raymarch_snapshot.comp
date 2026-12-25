@@ -1056,7 +1056,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
 
     vec3 worldMin = vec3(0.0);
     vec3 worldMax = vec3(float(pc.dimSecX) * 16.0, float(pc.dimSecY) * 16.0, float(pc.dimSecZ) * 16.0);
-    if (ubo.sliceBounds.z > 0.5) {
+    if (ubo.sliceBounds.z == 1.0) {
         worldMin.y = max(worldMin.y, ubo.sliceBounds.x - float(pc.minSecY) * 16.0);
         worldMax.y = min(worldMax.y, ubo.sliceBounds.y + 1.0 - float(pc.minSecY) * 16.0);
     }
@@ -1095,6 +1095,46 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
         if (ard.x >= ard.y && ard.x >= ard.z) dir = (rd.x >= 0.0) ? 1u : 0u;
         else if (ard.y >= ard.z)              dir = (rd.y >= 0.0) ? 3u : 2u;
         else                                  dir = (rd.z >= 0.0) ? 5u : 4u;
+    }
+
+    // Skip empty layers without changing the DDA origin. Recomputing the
+    // intersection at a clipped AABB rounds differently on voxel edges.
+    int minLayer = 0, maxLayer = int(pc.dimSecY)-1;
+    if (ubo.sliceBounds.z == 2.0) {
+        minLayer = int(ubo.sliceBounds.x);
+        maxLayer = int(ubo.sliceBounds.y);
+        if (minLayer > maxLayer || (sec.y < minLayer && stepSign.y < 0) ||
+            (sec.y > maxLayer && stepSign.y > 0)) {
+            uncovered += 1.0;
+            return evaluateSky(rd);
+        }
+        int target = clamp(sec.y, minLayer, maxLayer);
+        if (sec.y != target) {
+            // Preserve repeated floating point additions and the X, Y, Z
+            // tie order of the full traversal, including near-parallel rays.
+            while (sec.y != target) {
+                tCur = tMaxSec.y;
+                tMaxSec.y += tDeltaSec.y;
+                sec.y += stepSign.y;
+            }
+            if (tCur >= tExit) {
+                uncovered += 1.0;
+                return evaluateSky(rd);
+            }
+            while (tMaxSec.x <= tCur && uint(sec.x) < pc.dimSecX) {
+                tMaxSec.x += tDeltaSec.x;
+                sec.x += stepSign.x;
+            }
+            while (tMaxSec.z < tCur && uint(sec.z) < pc.dimSecZ) {
+                tMaxSec.z += tDeltaSec.z;
+                sec.z += stepSign.z;
+            }
+            if (uint(sec.x) >= pc.dimSecX || uint(sec.z) >= pc.dimSecZ) {
+                uncovered += 1.0;
+                return evaluateSky(rd);
+            }
+            dir = stepSign.y > 0 ? 3u : 2u;
+        }
     }
 
     bool volumetricTrans = (pc.flags & 4u) != 0u;
@@ -1183,7 +1223,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
             dir = (stepSign.z > 0) ? 5u : 4u;
         }
         if (tCur >= tExit || any(lessThan(sec, ivec3(0))) ||
-            sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ)) {
+            sec.x >= int(pc.dimSecX) || sec.y < minLayer || sec.y > maxLayer || sec.z >= int(pc.dimSecZ)) {
             break;
         }
     }

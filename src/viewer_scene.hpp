@@ -119,16 +119,30 @@ struct Projection {
       : source(options) {
     filename=tuff::vkc::utf8FromWide(options.schematicPath.filename().wstring());
     cfg.allowPathTracing=false;
+    cfg.livePreview=true;
     upload(live,{});
   }
 
   void upload(dda::Scene& scene,tuff::vkc::LoadProgress progress) {
     std::string error;
-    fluidFrames = std::move(scene.assets.fluidFrames);
-    for (const auto& track : fluidFrames) hasAnimation |= !track.empty();
     entityCount = scene.details.parsedEntityCount;
     signCount = scene.details.signCount;
     bounds = scene.bounds;
+    prepareAssets(scene);
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.ssaa = 1;
+    cfg.shaderDir = source.shaderDir;
+    std::array<uint8_t, 16*16*4> lightmap;
+    lightmap.fill(255);
+    if (!gpu.upload(scene.assets, scene.world, lightmap, cfg, stats, error, &scene.details, progress))
+      renderFailure(error);
+  }
+
+  void prepareAssets(dda::Scene& scene) {
+    fluidFrames = std::move(scene.assets.fluidFrames);
+    hasAnimation=false;
+    for (const auto& track : fluidFrames) hasAnimation |= !track.empty();
     fallback = scene.assets.loadedFromJar == 0;
     // Preserve the actual fraction of glass covered by the frame and streaks.
     // The ordinary cutout mip chain stores rescaled alpha for binary testing.
@@ -142,14 +156,6 @@ struct Projection {
         sum += atlas.mips[0].at((layer * texels + i) * 4 + 3);
       glass.pad[0] = 1u + uint32_t((sum + texels / 2) / texels);
     }
-    cfg.width = 1920;
-    cfg.height = 1080;
-    cfg.ssaa = 1;
-    cfg.shaderDir = source.shaderDir;
-    std::array<uint8_t, 16*16*4> lightmap;
-    lightmap.fill(255);
-    if (!gpu.upload(scene.assets, scene.world, lightmap, cfg, stats, error, &scene.details, progress))
-      renderFailure(error);
   }
 
   void fitVisible(Camera& camera, double aspect, const Quality& quality) {

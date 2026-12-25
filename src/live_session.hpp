@@ -133,6 +133,8 @@ class LiveSession {
       }
     }
     auto sid=baker.internBlockState(name,props);
+    // A TNT block can become a rendered entity without another block edit.
+    if(first && name=="tnt") liveModels.primeTnt();
     // An extending piston introduces a moving block and a head even if
     // neither exists in the input. Reuse the device across those frames.
     if(name=="piston" || name=="sticky_piston") {
@@ -157,7 +159,7 @@ class LiveSession {
     // Prime the other half of common redstone switches so an edge can
     // reuse the texture atlas and GPU device.
     for(auto& [k,v]:props)
-      if(k=="lit" || k=="powered" || k=="triggered" || k=="enabled" || k=="extended") {
+      if(k=="lit" || k=="powered" || k=="triggered" || k=="enabled" || k=="extended" || k=="open") {
         std::string old=v;
         v=v=="true"?"false":"true";
         baker.internBlockState(name,props);
@@ -238,28 +240,43 @@ public:
       first=false;
     }
     const bool blockChange=!mirror.changedGrid.empty() || !mirror.changedPages.empty();
-    const bool rebuild=recovering || !target || atlasCount!=baker.internedStateCount() || liveModels.dirtyAtlas();
+    const bool rebuild=recovering || !target;
+    const bool meshes=rebuild || liveModels.dirtyAtlas();
+    const bool assets=meshes || atlasCount!=baker.internedStateCount();
     auto [p,n,lo,hi,gt,chunks,entityCount,regions]=mirror.info;
-    if(rebuild) {
+    if(assets) {
       dda::Scene world;
-      world.bounds={p.x,p.y,p.z,p.x+n.x-1,p.y+n.y-1,p.z+n.z-1};
-      world.world=mirror.data;
       liveModels.prepare(baker);
       world.assets=baker.finalizeAssetPack();
-      liveModels.bake(world,baker,p);
-      target=std::make_unique<Projection>(src,world);
+      if(meshes) liveModels.bake(world,baker,p);
+      if(rebuild) {
+        world.bounds={p.x,p.y,p.z,p.x+n.x-1,p.y+n.y-1,p.z+n.z-1};
+        world.world=mirror.data;
+        target=std::make_unique<Projection>(src,world);
+        target->cfg.biomeTint=biomes[biome].tint(baker.colormaps());
+      } else {
+        std::string error;
+        target->prepareAssets(world);
+        if(!target->gpu.replaceModels(world.assets,meshes?&world.details:nullptr,error))
+          renderFailure(error);
+      }
       atlasCount=baker.internedStateCount();
-      target->cfg.biomeTint=biomes[biome].tint(baker.colormaps());
-    } else if(blockChange) {
+    }
+    if(!rebuild && blockChange) {
       std::string error;
       if(!target->gpu.patchVoxels(mirror.data,mirror.changedGrid,mirror.changedPages,error))
         renderFailure(error);
     }
     const bool changed=rebuild || blockChange || entityChange;
+    if(rebuild || blockChange) {
+      auto [firstLayer,lastLayer]=mirror.occupiedLayers();
+      target->cfg.firstLayer=firstLayer;
+      target->cfg.lastLayer=lastLayer;
+    }
     if(changed) target->passCount=0;
     target->info.sizeX=n.x;target->info.sizeY=n.y;target->info.sizeZ=n.z;
     target->info.nonAirBlocks=mirror.blocks;
-    if(rebuild || entityChange) liveModels.upload(*target);
+    if(meshes || entityChange) liveModels.upload(*target);
     target->entityCount=entityCount;
     retry=false;
     if(!failure.empty()) {sentRate=0;throw std::runtime_error(failure);}

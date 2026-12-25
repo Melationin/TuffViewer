@@ -244,7 +244,28 @@ void computeSkyAndFogColors(float timeOfDay,
   outHorizonFog = glm::mix(outHorizonFog, sunsetHorizon, twilight * twilight * 0.55f);
 }
 
-struct HeadlessCtx {
+// Only these resources depend on the set of known live models. A refresh
+// keeps the device, frame attachments, descriptors, pipelines and voxels.
+struct BlockAssets {
+  AllocatedImage blockTexImage;
+  VkSampler blockTexSampler = VK_NULL_HANDLE;
+  AllocatedImage lightmapImage;
+  VkSampler lightmapSampler = VK_NULL_HANDLE;
+
+  AllocatedBuffer blockInfoBuffer;
+  AllocatedBuffer raymarchBoxBuffer;
+};
+struct EntityAssets {
+  AllocatedBuffer entityVertexBuffer;
+  AllocatedBuffer entityIndexBuffer;
+  AllocatedBuffer entityInstanceBuffer;
+  AllocatedBuffer entityIndirectBuffer;
+  AllocatedImage entityTexImage;
+  VkSampler entityTexSampler = VK_NULL_HANDLE;
+};
+
+struct HeadlessCtx : BlockAssets, EntityAssets {
+  uint32_t liveWidth=0, liveRows=0;
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -271,13 +292,6 @@ struct HeadlessCtx {
   VkFence fence = VK_NULL_HANDLE;
   VkQueryPool queryPool = VK_NULL_HANDLE;
 
-  AllocatedImage blockTexImage;
-  VkSampler blockTexSampler = VK_NULL_HANDLE;
-  AllocatedImage lightmapImage;
-  VkSampler lightmapSampler = VK_NULL_HANDLE;
-
-  AllocatedBuffer blockInfoBuffer;
-  AllocatedBuffer raymarchBoxBuffer;
   AllocatedBuffer raymarchGridBuffer;
   AllocatedBuffer raymarchMaskBuffer;
   AllocatedBuffer raymarchVoxelBuffer;
@@ -297,12 +311,6 @@ struct HeadlessCtx {
   VkDescriptorSet descSet = VK_NULL_HANDLE;
 
   // Instanced Entity Graphics Pass resources (allocated only when entities exist in DDA mode)
-  AllocatedBuffer entityVertexBuffer;
-  AllocatedBuffer entityIndexBuffer;
-  AllocatedBuffer entityInstanceBuffer;
-  AllocatedBuffer entityIndirectBuffer;
-  AllocatedImage entityTexImage;
-  VkSampler entityTexSampler = VK_NULL_HANDLE;
   AllocatedImage entityColorMsaa;
   AllocatedImage entityDepthMsaa;
   AllocatedImage entityResolveImg;
@@ -325,26 +333,43 @@ struct HeadlessCtx {
 
   #include "rt_acceleration.inl"
 
+  void destroyBuf(AllocatedBuffer& b) {
+    if (b.buffer != VK_NULL_HANDLE && allocator != VK_NULL_HANDLE) {
+      vmaDestroyBuffer(allocator, b.buffer, b.allocation);
+    }
+    b = {};
+  }
+  void destroyImg(AllocatedImage& img) {
+    if (img.view != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+      vkDestroyImageView(device, img.view, nullptr);
+    }
+    if (img.image != VK_NULL_HANDLE && allocator != VK_NULL_HANDLE) {
+      vmaDestroyImage(allocator, img.image, img.allocation);
+    }
+    img = {};
+  }
+
+  void releaseAssets(BlockAssets& a) {
+    if (a.blockTexSampler) vkDestroySampler(device,a.blockTexSampler,nullptr);
+    if (a.lightmapSampler) vkDestroySampler(device,a.lightmapSampler,nullptr);
+    destroyImg(a.blockTexImage);
+    destroyImg(a.lightmapImage);
+    destroyBuf(a.blockInfoBuffer);
+    destroyBuf(a.raymarchBoxBuffer);
+  }
+  void releaseAssets(EntityAssets& a) {
+    if (a.entityTexSampler) vkDestroySampler(device,a.entityTexSampler,nullptr);
+    destroyImg(a.entityTexImage);
+    destroyBuf(a.entityVertexBuffer);
+    destroyBuf(a.entityIndexBuffer);
+    destroyBuf(a.entityInstanceBuffer);
+    destroyBuf(a.entityIndirectBuffer);
+  }
+
   ~HeadlessCtx() {
     if (device != VK_NULL_HANDLE) {
       vkDeviceWaitIdle(device);
     }
-    auto destroyBuf = [&](AllocatedBuffer& b) {
-      if (b.buffer != VK_NULL_HANDLE && allocator != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(allocator, b.buffer, b.allocation);
-      }
-      b = {};
-    };
-    auto destroyImg = [&](AllocatedImage& img) {
-      if (img.view != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
-        vkDestroyImageView(device, img.view, nullptr);
-      }
-      if (img.image != VK_NULL_HANDLE && allocator != VK_NULL_HANDLE) {
-        vmaDestroyImage(allocator, img.image, img.allocation);
-      }
-      img = {};
-    };
-
     if (device != VK_NULL_HANDLE) {
       if (entityDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, entityDescPool, nullptr);
       if (entityDrawPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entityDrawPipeline, nullptr);
@@ -353,7 +378,6 @@ struct HeadlessCtx {
       if (entitySeedPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entitySeedPipeline, nullptr);
       if (entitySeedPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, entitySeedPipelineLayout, nullptr);
       if (entitySeedSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, entitySeedSetLayout, nullptr);
-      if (entityTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, entityTexSampler, nullptr);
       if (descPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descPool, nullptr);
       if (singlePipeline) vkDestroyPipeline(device,singlePipeline,nullptr);
       if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
@@ -365,24 +389,17 @@ struct HeadlessCtx {
       if (bouncePipeline) vkDestroyPipeline(device, bouncePipeline, nullptr);
       if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
       if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
-      if (blockTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, blockTexSampler, nullptr);
-      if (lightmapSampler != VK_NULL_HANDLE) vkDestroySampler(device, lightmapSampler, nullptr);
       if (queryPool != VK_NULL_HANDLE) vkDestroyQueryPool(device, queryPool, nullptr);
       if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
       if (cmdPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, cmdPool, nullptr);
     }
 
+    releaseAssets(static_cast<BlockAssets&>(*this));
+    releaseAssets(static_cast<EntityAssets&>(*this));
     destroyImg(entityResolveImg);
     destroyImg(entityDepthMsaa);
     destroyImg(entityColorMsaa);
-    destroyImg(entityTexImage);
-    destroyBuf(entityIndirectBuffer);
-    destroyBuf(entityInstanceBuffer);
-    destroyBuf(entityIndexBuffer);
-    destroyBuf(entityVertexBuffer);
     destroyBuf(entityDepthBuffer);
-    destroyImg(blockTexImage);
-    destroyImg(lightmapImage);
 #ifndef TUFF_NO_OIDN
     destroyBuf(oidnBuffer);
 #endif
@@ -395,8 +412,6 @@ struct HeadlessCtx {
     destroyBuf(raymarchVoxelBuffer);
     destroyBuf(raymarchMaskBuffer);
     destroyBuf(raymarchGridBuffer);
-    destroyBuf(raymarchBoxBuffer);
-    destroyBuf(blockInfoBuffer);
 
     if (allocator != VK_NULL_HANDLE) {
       vmaDestroyAllocator(allocator);
@@ -678,7 +693,8 @@ struct HeadlessCtx {
       VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
       f2.pNext = &f13;
       vkGetPhysicalDeviceFeatures2(pd, &f2);
-      if (!f13.synchronization2 || (graphics && !f13.dynamicRendering)) {
+      if (!f13.synchronization2 ||
+          (graphics && (!f13.dynamicRendering || !f13.shaderDemoteToHelperInvocation))) {
         continue;
       }
 
@@ -729,7 +745,8 @@ struct HeadlessCtx {
     }
 
     if (best.pd == VK_NULL_HANDLE) {
-      error = "No Vulkan 1.3 compute-capable physical device found.";
+      error = graphics ? "Vulkan 1.3 graphics and compute with dynamic rendering and shader demote required."
+                       : "No Vulkan 1.3 compute-capable physical device found.";
       return false;
     }
 
@@ -744,6 +761,8 @@ struct HeadlessCtx {
     VkPhysicalDeviceVulkan13Features enable13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     enable13.synchronization2 = VK_TRUE;
     enable13.dynamicRendering = graphics;
+    // Vulkan 1.3 glslc emits OpDemoteToHelperInvocation for alpha discard.
+    enable13.shaderDemoteToHelperInvocation = graphics;
     VkPhysicalDeviceFeatures supported{};
     vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
     hasMultiDrawIndirect = graphics && supported.multiDrawIndirect && supported.drawIndirectFirstInstance;
@@ -1256,6 +1275,11 @@ struct HeadlessCtx {
       return false;
     }
 
+    writeComputeDescriptors();
+    return true;
+  }
+
+  void writeComputeDescriptors() {
     const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
     const VkDescriptorBufferInfo gridInfo{raymarchGridBuffer.buffer, 0, raymarchGridBuffer.size};
     const VkDescriptorBufferInfo maskInfo{raymarchMaskBuffer.buffer, 0, raymarchMaskBuffer.size};
@@ -1284,7 +1308,6 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &profileInfo, nullptr},
     };
     vkUpdateDescriptorSets(device, profileStages ? 12u : 11u, writes, 0, nullptr);
-    return true;
   }
 
   // Keep draw order and split even a single template with many instances.
@@ -1522,6 +1545,9 @@ struct HeadlessCtx {
         return false;
       }
     }
+
+    // A new model only changes the meshes, instances and entity atlas.
+    if (entityDrawSet) return true;
 
     // 3. Create offscreen band 4x MSAA Color + Depth attachments + 1x Resolve image
     auto createAttachment = [&](VkFormat fmt, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
@@ -1806,6 +1832,11 @@ struct HeadlessCtx {
     entitySeedSet = sets[0];
     entityDrawSet = sets[1];
 
+    writeEntityDescriptors();
+    return true;
+  }
+
+  void writeEntityDescriptors() {
     const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
     const VkDescriptorBufferInfo pxInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
     const VkDescriptorBufferInfo depInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
@@ -1825,7 +1856,6 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfo, nullptr, nullptr},
     };
     vkUpdateDescriptorSets(device, 8, writes, 0, nullptr);
-    return true;
   }
 
   double queryDeviceLocalUsedMB() const {
@@ -1890,6 +1920,75 @@ bool GpuRaymarch::prepareRayTracing(std::string& error,bool hardware) {
   }
 #endif
   (hardware ? impl_->rtPipeline : impl_->bouncePipeline) = pipeline;
+  return true;
+}
+
+bool GpuRaymarch::replaceModels(const AssetPack& assets, EntityRenderScene* models, std::string& error) {
+  if (!impl_ || !impl_->liveWidth || impl_->pathCapacity || impl_->profileStages) {
+    error="Model changes require a live DDA scene";
+    return false;
+  }
+  auto& ctx=*impl_;
+  const auto dir=ctx.bounceShader.parent_path();
+  // Fluid support is a specialization constant. Upgrade once when the first
+  // fluid is introduced, without recreating the device or voxel buffers.
+  if (assets.hasFluids && !ctx.hasSceneFluids) {
+    VkPipeline multi{}, single{};
+    if (!ctx.buildComputeShader(resolveSnapshotShaderPath(dir),true,multi,error)) return false;
+    if (!ctx.buildComputeShader(dir/"raymarch_single.comp.spv",true,single,error)) {
+      vkDestroyPipeline(ctx.device,multi,nullptr);
+      return false;
+    }
+    vkDestroyPipeline(ctx.device,ctx.pipeline,nullptr);
+    vkDestroyPipeline(ctx.device,ctx.singlePipeline,nullptr);
+    ctx.pipeline=multi;
+    ctx.singlePipeline=single;
+    ctx.hasSceneFluids=true;
+  }
+  if (models && !ctx.entityDrawSet) {
+    AllocatedBuffer depth{};
+    if (!ctx.createBuffer(ctx.outPixelBuffer.size*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,0,depth,error)) return false;
+    std::swap(ctx.entityDepthBuffer,depth);
+    ctx.writeComputeDescriptors();
+    ctx.destroyBuf(depth);
+  }
+  // The preceding draw has completed its fence. Keep old descriptor targets
+  // alive until every upload succeeds, including the first entity attachment.
+  struct Refresh {
+    HeadlessCtx& ctx;
+    bool meshes;
+    BlockAssets blocks{};
+    EntityAssets entities{};
+    bool committed=false;
+    void exchange() {
+      std::swap(blocks,static_cast<BlockAssets&>(ctx));
+      if (meshes) std::swap(entities,static_cast<EntityAssets&>(ctx));
+    }
+    ~Refresh() {
+      if (!committed) exchange();
+      ctx.releaseAssets(blocks);
+      ctx.releaseAssets(entities);
+    }
+  } refresh{ctx,models!=nullptr};
+  refresh.exchange();
+  std::array<uint8_t,16*16*4> lightmap;
+  lightmap.fill(255);
+  if (!ctx.uploadTextures(assets,lightmap,error) ||
+      !ctx.uploadStorageBuffer(assets.blockInfos.data(),assets.blockInfos.size()*sizeof(BlockRenderInfo),
+                               ctx.blockInfoBuffer,error) ||
+      !ctx.uploadStorageBuffer(assets.bakedQuads.data(),assets.bakedQuads.size()*sizeof(BakedQuadGpu),
+                               ctx.raymarchBoxBuffer,error)) return false;
+  if (models) {
+    if (!ctx.createEntityResourcesAndPipelines(*models,ctx.liveWidth,ctx.liveRows,dir,error)) return false;
+    ctx.liveInstances=false;
+    models->clearCpuData();
+    ctx.details=std::move(*models);
+  }
+  ctx.writeComputeDescriptors();
+  if (ctx.entityDrawSet) ctx.writeEntityDescriptors();
+  refresh.committed=true;
+  ctx.historyValid=ctx.entityCacheValid=false;
   return true;
 }
 
@@ -2053,7 +2152,11 @@ bool GpuRaymarch::upload(
   }
   const bool graphics = details && !details->empty();
   progress.set(LoadProgress::Device);
-  if (!ctx.initComputeDevice(outStats.gpuName, outError, graphics)) {
+  if (cfg.livePreview) {
+    ctx.liveWidth=cfg.width;
+    ctx.liveRows=std::min(cfg.height,kMaxBandRows);
+  }
+  if (!ctx.initComputeDevice(outStats.gpuName, outError, graphics || cfg.livePreview)) {
     return false;
   }
   VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -2310,6 +2413,11 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
   ubo.sliceBounds[0] = static_cast<float>(cfg.slice.minY);
   ubo.sliceBounds[1] = static_cast<float>(cfg.slice.maxY);
   ubo.sliceBounds[2] = cfg.slice.enabled ? 1.0f : 0.0f;
+  if (!cfg.slice.enabled && !cfg.rayTracing && cfg.firstLayer>=0) {
+    ubo.sliceBounds[0]=float(cfg.firstLayer);
+    ubo.sliceBounds[1]=float(cfg.lastLayer);
+    ubo.sliceBounds[2]=2.0f;
+  }
   ubo.maxDrawsPerPass[0] = cfg.tileX;
   ubo.maxDrawsPerPass[1] = cfg.tileY;
   ubo.maxDrawsPerPass[2] = fullW;

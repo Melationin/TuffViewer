@@ -17,6 +17,7 @@ class LiveGrid {
     bool touched=false;
   };
   std::vector<Page> pages;
+  std::vector<unsigned> layerPages;
   std::vector<uint32_t> freeSlots, touched;
   uint32_t index(Cell p) const {
     return ((p.x-info.min.x)>>4)+data.dimSecX*(((p.z-info.min.z)>>4)+
@@ -51,7 +52,16 @@ public:
     data.dimSecX=(info.max.x-info.min.x+1)/16;
     data.dimSecY=(info.max.y-info.min.y+1)/16;
     data.dimSecZ=(info.max.z-info.min.z+1)/16;
+    layerPages.resize(data.dimSecY);
     data.sectionGrid.resize(size_t(data.dimSecX)*data.dimSecY*data.dimSecZ);
+  }
+  // Inclusive section indices relative to minSecY. An empty interval is
+  // valid: the voxel pass still supplies the sky and depth for entities.
+  std::pair<int,int> occupiedLayers() const {
+    int lo=0, hi=int(layerPages.size())-1;
+    while(lo<=hi && !layerPages[lo]) ++lo;
+    while(hi>=lo && !layerPages[hi]) --hi;
+    return {lo,hi};
   }
   uint32_t at(Cell p) const {
     if(p.x<info.min.x || p.x>info.max.x || p.y<info.min.y || p.y>info.max.y ||
@@ -69,6 +79,7 @@ public:
       if(!entry) {
         if(!id) continue;
         entry=int(allocate()+1);
+        ++layerPages[(p.y-info.min.y)>>4];
         changedGrid.push_back(grid);
       }
       const auto slot=uint32_t(entry-1);
@@ -108,6 +119,7 @@ public:
       else {
         entry=0;
         freeSlots.push_back(slot);
+        --layerPages[grid/(data.dimSecX*data.dimSecZ)];
         changedGrid.push_back(grid);
       }
     }

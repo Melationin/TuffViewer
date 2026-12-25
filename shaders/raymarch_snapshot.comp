@@ -251,6 +251,12 @@ vec4 sampleBlockTexGrad(uint texLayer, vec2 uv, uint dir, float tHit,
 }
 
 vec3 resolveTint(uint tintMode, uint dir, uint fixedTint565) {
+    if ((ubo.maxMeshletsPerBin.w & 65536u) != 0u) {
+        if (tintMode == 1u || (tintMode == 4u && dir == 2u))
+            return unpackRgb565(ubo.maxMeshletsPerBin.z & 65535u);
+        if (tintMode == 2u) return unpackRgb565(ubo.maxMeshletsPerBin.z >> 16u);
+        if (tintMode == 3u) return unpackRgb565(ubo.maxMeshletsPerBin.w & 65535u);
+    }
     if (tintMode == 1u) return vec3(0.486, 0.741, 0.420);
     if (tintMode == 2u) return vec3(0.388, 0.659, 0.255);
     if (tintMode == 3u) return vec3(0.247, 0.463, 0.894);
@@ -546,7 +552,7 @@ bool testSimpleVoxel(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 g
         uint ovTex = (meta >> 9u) & 0xFFFu;
         if (ovTex == 0u) ovTex = texLayer + 1u;
         vec4 ov = sampleBlockTexGrad(ovTex, uv, entryDir, tVox, rd, rdDx, rdDy, vec2(1.0));
-        rgb = mix(tex.rgb, ov.rgb * vec3(0.486, 0.741, 0.420), ov.a);
+        rgb = mix(tex.rgb, ov.rgb * resolveTint(1u, 2u, 0u), ov.a);
     } else {
         rgb = tex.rgb * tint;
     }

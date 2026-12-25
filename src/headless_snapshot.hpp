@@ -37,6 +37,8 @@ struct HeadlessSnapshotConfig {
   uint32_t ssaa = 2; // 1, 2 (2x2 RGSS), or 4 (4x4 stratified)
   float timeOfDay = 0.25f;
   bool enableSunShadow = false;
+  // Optional grass, foliage and water RGB565 overrides for interactive DDA.
+  std::array<uint16_t,3> biomeTint{};
   bool allowPathTracing = false;
   bool rayTracing = false;
   bool hardwareRT = false;
@@ -105,6 +107,8 @@ class GpuRaymarch {
               const std::array<uint8_t, 16 * 16 * 4>& lightmap,
               const HeadlessSnapshotConfig& capacity, HeadlessSnapshotStats& stats,
               std::string& error, EntityRenderScene* details = nullptr, LoadProgress progress = {});
+  // DDA-only, synchronous preview. Keeps device, atlas and pipelines alive.
+  bool replaceVoxels(const RaymarchWorldData& world, std::string& error);
   // Pass pixels for a single-band preview. RGBA remains valid until the next draw.
   // Without pixels the view is streamed to its PNG file.
   bool draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,

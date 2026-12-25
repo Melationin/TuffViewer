@@ -1,0 +1,212 @@
+#pragma once
+#include "live_api.hpp"
+#include "viewer_scene.hpp"
+#include "schematic_loader.hpp"
+#include <optional>
+#include <sstream>
+#include <unordered_map>
+
+namespace viewer {
+struct Biome {
+  const char* label;
+  float temperature, rainfall;
+  uint32_t water, grass=0, foliage=0;
+  bool humid=false;
+  std::array<uint16_t,3> tint(const tuff::vkc::BiomeColormapData& maps) const {
+    auto rgb=[](uint32_t c) {
+      return tuff::vkc::BiomeColormapData::packRgb565(uint8_t(c>>16),uint8_t(c>>8),uint8_t(c));
+    };
+    return {grass ? rgb(grass) : maps.sampleGrassRgb565(temperature,rainfall),
+            foliage ? rgb(foliage) : maps.sampleFoliageRgb565(temperature,rainfall),rgb(water)};
+  }
+};
+// Uniform presets from 26.1 worldgen/biome. Swamp grass uses one of its
+// two colours rather than the position-dependent noise modifier.
+inline constexpr Biome biomes[]{
+  {"平原",.8f,.4f,0x3f76e4}, {"森林",.7f,.8f,0x3f76e4},
+  {"沙漠",2.f,0.f,0x3f76e4}, {"丛林",.95f,.9f,0x3f76e4,0,0,true},
+  {"沼泽",.8f,.9f,0x617b64,0x6a7039,0x6a7039,true},
+  {"樱花树林",.5f,.8f,0x5db7ef,0xb6db61,0xb6db61},
+  {"恶地",2.f,0.f,0x3f76e4,0x90814d,0x9e814d},
+  {"积雪的平原",0.f,.5f,0x3f76e4}, {"针叶林",.25f,.8f,0x3f76e4}
+};
+
+struct LiveHit { Cell block, adjacent; };
+struct Sight {
+  std::array<double,3> eye,forward,right,up;
+  double halfW,halfH,focal;
+  Sight(const Camera& camera, int w,int h) {
+    auto& p=camera.pose;
+    double c=std::cos(p.yaw),s=std::sin(p.yaw),cp=std::cos(p.pitch),sp=std::sin(p.pitch);
+    eye={p.x,p.y,p.z}; forward={c*cp,sp,s*cp}; right={-s,0,c}; up={-c*sp,cp,-s*sp};
+    halfW=w*.5; halfH=h*.5; focal=halfH/std::tan(camera.fov*Camera::pi/360.);
+  }
+  bool project(double x,double y,double z,float& sx,float& sy) const {
+    auto dot=[&](auto& d){return (x-eye[0])*d[0]+(y-eye[1])*d[1]+(z-eye[2])*d[2];};
+    double depth=dot(forward);
+    if(depth<.025) return false;
+    sx=float(halfW+focal*dot(right)/depth);
+    sy=float(halfH-focal*dot(up)/depth);
+    return true;
+  }
+  std::optional<LiveHit> pick(Live* sim,double mx,double my) const {
+    // Intersect the loaded columns first so even distant cameras work.
+    auto info=liveInfo(sim);
+    int lo[]{info.min.x,info.min.y,info.min.z},hi[]{info.max.x,info.max.y,info.max.z};
+    double d[3],begin=0,end=1e12;
+    int face=-1;
+    for(int i=0;i<3;i++){
+      d[i]=forward[i]+((mx-halfW)*right[i]+(halfH-my)*up[i])/focal;
+      if(std::abs(d[i])<1e-12){
+        if(eye[i]<lo[i] || eye[i]>=hi[i]+1) return {};
+        d[i]=0; continue;
+      }
+      double a=(lo[i]-eye[i])/d[i], b=(hi[i]+1-eye[i])/d[i];
+      if(a>b) std::swap(a,b);
+      if(a>begin){begin=a;face=i;}
+      end=std::min(end,b);
+    }
+    if(end<=begin) return {};
+    int p[3],step[3];
+    double next[3],delta[3];
+    for(int i=0;i<3;i++) {
+      p[i]=int(std::floor(eye[i]+(begin+1e-7)*d[i]));
+      step[i]=d[i]>0 ? 1 : -1;
+      next[i]=d[i] ? (p[i]+(d[i]>0)-eye[i])/d[i] : 1e30;
+      delta[i]=d[i] ? std::abs(1./d[i]) : 1e30;
+    }
+    while(begin<end) {
+      Cell hit{p[0],p[1],p[2]};
+      if(liveAt(sim,hit)) {
+        if(face>=0) p[face]-=step[face];
+        return LiveHit{hit,{p[0],p[1],p[2]}};
+      }
+      face=int(std::min_element(next,next+3)-next);
+      begin=next[face]; next[face]+=delta[face]; p[face]+=step[face];
+    }
+    return {};
+  }
+};
+
+class LiveSession {
+  std::unique_ptr<Live,decltype(&liveClose)> handle{nullptr,liveClose};
+  tuff::vkc::ModelBaker baker;
+  std::unordered_map<uint32_t,uint16_t> models{{0,0}};
+  uint32_t atlasCount=0;
+  bool first=true;
+  using Pages=std::unordered_map<uint64_t,std::array<uint32_t,4096>>;
+  Pages previous;
+  uint16_t model(uint32_t id) {
+    if (auto i=models.find(id); i!=models.end()) return i->second;
+    std::string spec=liveState(get(),id);
+    auto bracket=spec.find('[');
+    auto name=spec.substr(0,bracket);
+    std::vector<std::pair<std::string,std::string>> props;
+    if(bracket!=std::string::npos){
+      std::istringstream fields(spec.substr(bracket+1,spec.size()-bracket-2));
+      for(std::string kv;std::getline(fields,kv,',');) {
+        auto a=kv.find('=');
+        props.emplace_back(kv.substr(0,a),kv.substr(a+1));
+      }
+    }
+    auto sid=baker.internBlockState(name,props);
+    // Prime the other half of common redstone switches so an edge can
+    // reuse the texture atlas and GPU device.
+    for(auto& [k,v]:props)
+      if(k=="lit" || k=="powered" || k=="triggered" || k=="enabled") {
+        std::string old=v;
+        v=v=="true"?"false":"true";
+        baker.internBlockState(name,props);
+        v=old;
+      }
+    return models.emplace(id,sid).first->second;
+  }
+public:
+  int biome=0;
+  Live* get() const {return handle.get();}
+  LiveInfo info() const {return liveInfo(get());}
+  LiveSession(const dda::RenderOptions& src, Cell dest, int preset, std::string* notice=nullptr):biome(preset) {
+    if(_wcsicmp(src.schematicPath.extension().c_str(),L".litematic"))
+      throw std::runtime_error("模拟需要 .litematic 文件");
+    LiveError e;
+    handle.reset(liveOpen(src.schematicPath.c_str(),dest,biomes[biome].humid,&e));
+    if(notice) *notice=e.warning;
+    if(!handle) throw std::runtime_error(e.text);
+    if(!baker.init(src.clientJarPath,{})) throw std::runtime_error("无法加载方块材质");
+  }
+  void setBiome(int i,Projection& scene) {
+    biome=i;
+    liveHumidity(get(),biomes[i].humid);
+    scene.cfg.biomeTint=biomes[i].tint(baker.colormaps());
+    scene.passCount=0;
+  }
+  void set(Cell p,const char* state) {
+    LiveError e;
+    if(!liveSet(get(),p,state,&e)) throw std::runtime_error(e.text);
+  }
+  void step(int n) {
+    LiveError e;
+    if(!liveStep(get(),n,&e)) throw std::runtime_error(e.text);
+  }
+  bool refresh(const dda::RenderOptions& src,std::unique_ptr<Projection>& target) {
+    using namespace tuff::vkc;
+    // Reuse CPU pages. Do not rebuild a GPU scene on a tick without edits.
+    struct Scan {
+      Pages* pages;
+      std::vector<uint64_t> keys;
+      bool changed=false;
+      std::exception_ptr error;
+    } scan{&previous};
+    liveSections(get(),&scan,[](void* opaque,Cell p,const uint32_t* ids){
+      auto& s=*static_cast<Scan*>(opaque);
+      if(s.error) return;
+      try {
+        const auto key=packSectionKey(p.x>>4,p.y>>4,p.z>>4);
+        s.keys.push_back(key);
+        auto [it,newPage]=s.pages->try_emplace(key);
+        auto& page=it->second;
+        if(newPage || !std::equal(page.begin(),page.end(),ids)){
+          std::copy_n(ids,4096,page.data()); s.changed=true;
+        }
+      } catch(...) {s.error=std::current_exception();}
+    });
+    if(scan.error) std::rethrow_exception(scan.error);
+    if(!first && !scan.changed && scan.keys.size()==previous.size()) return false;
+    first=true;
+    if(previous.size()!=scan.keys.size()) {
+      std::sort(scan.keys.begin(),scan.keys.end());
+      std::erase_if(previous,[&](const auto& kv){
+        return !std::binary_search(scan.keys.begin(),scan.keys.end(),kv.first);
+      });
+    }
+    LoadedSchematic sch;
+    auto& region=sch.regions.emplace_back();
+    uint64_t count=0;
+    for(const auto& [key,page]:previous) {
+      uint16_t buf[4096];
+      for(int i=0;i<4096;++i){
+        buf[i]=model(page[i]); count+=buf[i]!=0;
+      }
+      auto packed=PackedSection::packFrom(buf);
+      if(!packed.isUniformAir()) region.sections.emplace(key,std::move(packed));
+    }
+    auto [p,n,lo,hi,gt,chunks,entities,regions]=info();
+    dda::Scene world;
+    world.bounds={p.x,p.y,p.z,p.x+n.x-1,p.y+n.y-1,p.z+n.z-1};
+    std::string err;
+    if(!dda::packLiveScene(sch,world.world,err)) renderFailure(err);
+    if(!target || atlasCount!=baker.internedStateCount()) {
+      world.assets=baker.finalizeAssetPack();
+      target=std::make_unique<Projection>(src,world);
+      atlasCount=baker.internedStateCount();
+      setBiome(biome,*target);
+    } else if(!target->gpu.replaceVoxels(world.world,err)) renderFailure(err);
+    target->passCount=0;
+    target->info.sizeX=n.x;target->info.sizeY=n.y;target->info.sizeZ=n.z;
+    target->info.nonAirBlocks=count;
+    target->entityCount=entities;
+    first=false;
+    return true;
+  }
+};
+} // namespace viewer

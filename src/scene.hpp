@@ -6,7 +6,7 @@
 #include "assets.hpp"
 #include "load_progress.hpp"
 
-namespace tuff::vkc { class ModelBaker; }
+namespace tuff::vkc { class ModelBaker; struct LoadedSchematic; }
 
 namespace dda {
 
@@ -20,6 +20,9 @@ struct Scene {
   tuff::vkc::RaymarchWorldData world;
   tuff::vkc::AssetPack assets;
 };
+
+// Consume the block sections using the same sparse DDA packer as file import.
+bool packLiveScene(tuff::vkc::LoadedSchematic&, tuff::vkc::RaymarchWorldData&, std::string&);
 
 bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& result, std::string& error,
                bool withDetails = false, tuff::vkc::ModelBaker* preparedBaker = nullptr,

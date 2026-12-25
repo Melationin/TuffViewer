@@ -522,6 +522,16 @@ bool buildRaymarchFromSchematic(LoadedSchematic& sch,
 
 } // namespace
 
+bool packLiveScene(LoadedSchematic& data, RaymarchWorldData& out, std::string& error) {
+  if (data.regions.size()==1 && data.regions[0].sections.empty()) {
+    out = {};
+    out.dimSecX = out.dimSecY = out.dimSecZ = 1;
+    out.sectionGrid.push_back(0);
+    return true;
+  }
+  return buildRaymarchFromSchematic(data,out,error);
+}
+
 bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult, std::string& outError,
                bool withDetails, ModelBaker* preparedBaker, uint32_t maxDecodeWorkers, LoadProgress progress) {
   outResult = {};

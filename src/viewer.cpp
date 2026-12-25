@@ -7,6 +7,9 @@
 #include <optional>
 #include <utility>
 
+#ifdef TUFF_LIVE
+#include "live_session.hpp"
+#endif
 #include "viewer_display.hpp"
 #include "viewer_export.hpp"
 #include "viewer_stats.hpp"
@@ -299,6 +302,10 @@ struct Viewer : ProjectionSession {
     if (saving.valid()) saving.wait();
   }
 
+  bool lab=false;
+#ifdef TUFF_LIVE
+#include "live_ui.inl"
+#endif
   void backgroundControls() {
     dirty |= ImGui::Combo("背景", &quality.background,
                           "当前天空颜色\0纯黑\0透明\0自定义颜色\0");
@@ -384,6 +391,9 @@ struct Viewer : ProjectionSession {
     input.unlock();
     error.clear();
     requestExport = false;
+#ifdef TUFF_LIVE
+    if(lab) endLab();
+#endif
     loadingName = scene->filename;
     try {
       if (recover(manual)) return;
@@ -417,6 +427,10 @@ struct Viewer : ProjectionSession {
       error = "请选择 .litematic、.schem 或 .nbt 文件";
       return;
     }
+#ifdef TUFF_LIVE
+    if(waiting.valid()) return;
+    if(lab) endLab();
+#endif
     settingsOpen = false;
     loadingName = utf8FromWide(path.filename().wstring());
     dda::RenderOptions options;
@@ -534,6 +548,19 @@ struct Viewer : ProjectionSession {
     const bool fit = frameRequested || (!input.minimal && controls && ImGui::IsKeyPressed(ImGuiKey_F, false));
     frameRequested = false;
     bool moving = false;
+#ifdef TUFF_LIVE
+    if (lab) {
+      if (!fit && controls) moving=labMotion(w,h,ticks,overViewport);
+      if(running && sim && !waiting.valid() && !popup && input.focused) {
+        const double now=ImGui::GetTime();
+        if(now>=due) {
+          int count=std::min(4,1+int((now-due)*rate));
+          due=std::max(now,due)+double(count)/rate;
+          liveChange(count);
+        }
+      }
+    } else
+#endif
     if (!fit && controls && input.minimal && !input.locked) {
       moving = previewMotion(w, h, ticks);
     } else if (!fit && controls) {
@@ -938,12 +965,12 @@ struct Viewer : ProjectionSession {
   }
 
   // Toolbar icons use the same logical grid at every display scale.
-  enum class Action { Open, Fit, Settings, Export, Retry };
+  enum class Action { Open, Fit, Settings, Export, Retry, Lab };
   bool tool(Action action, float x, float y, float width, const char* text,
             const char* help, bool compact, bool disabled) {
     auto* d = ImGui::GetWindowDrawList();
     const float s = scale, height = 32*s;
-    const bool primary = action==Action::Export || action==Action::Retry || !scene;
+    const bool primary = (lab && action==Action::Lab) || action==Action::Export || action==Action::Retry || !scene;
     const bool selected = action==Action::Settings && settingsOpen;
     ImGui::SetCursorScreenPos({x,y});
     ImGui::BeginDisabled(disabled);
@@ -971,6 +998,10 @@ struct Viewer : ProjectionSession {
       d->AddLine({center+a*s,mid+b*s},{center+c*s,mid+e*s},fg,1.45f*s);
     };
     switch (action) {
+      case Action::Lab:
+        stroke(-7,0,-4,0); stroke(-4,0,-2,-6); stroke(-2,-6,2,6);
+        stroke(2,6,4,0); stroke(4,0,7,0);
+        break;
       case Action::Open:
         stroke(-7,6,-7,-6); stroke(-7,-6,-2,-6); stroke(-2,-6,0,-4);
         stroke(0,-4,6,-4); stroke(6,-4,6,-1); stroke(-7,6,-5,-1);
@@ -1053,20 +1084,34 @@ struct Viewer : ProjectionSession {
     const float bottom = input.minimal ? h-input.rim() : h-std::round(34*s);
     if (w <= 2*input.rim() || bottom <= top) return;
     pollExport();
+#ifdef TUFF_LIVE
+    pollLab();
+#endif
     const bool popup = ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
     if (!input.minimal && scene && !popup && ImGui::IsKeyPressed(ImGuiKey_F3,false)) debugOpen = !debugOpen;
-    if (!input.minimal && scene && !pending.valid() && !preparingRT.valid() && !paused && !popup && !saving.valid() && ImGui::IsKeyPressed(ImGuiKey_F2,false)) {
+#ifdef TUFF_LIVE
+    if (!input.minimal && scene && !pending.valid() && !preparingRT.valid() && !waiting.valid() &&
+        !saving.valid() && !paused && !popup && !io.WantTextInput &&
+        (ImGui::IsKeyPressed(ImGuiKey_F4,false) || (lab && ImGui::IsKeyPressed(ImGuiKey_Escape,false)))) {
+      if(lab) endLab(); else loadLab();
+    }
+#endif
+    if (!lab && !input.minimal && scene && !pending.valid() && !preparingRT.valid() && !paused && !popup && !saving.valid() && ImGui::IsKeyPressed(ImGuiKey_F2,false)) {
       input.unlock();
       settingsOpen = !settingsOpen;
     }
     if (!popup && settingsOpen && ImGui::IsKeyPressed(ImGuiKey_Escape,false) && !io.WantTextInput)
       settingsOpen = false;
     const float settingsX = std::max(0.f,w-322*s);
-    const bool overViewport = ImGui::IsMouseHoveringRect({0,top},{settingsOpen ? settingsX : w,bottom},false);
-    update(int(w)-2*input.rim(), int(bottom-top), overViewport);
+    const float viewWidth = lab ? std::max(w*.35f, w-342*s) : w;
+    const bool overViewport = ImGui::IsMouseHoveringRect({0,top},{settingsOpen ? settingsX : viewWidth,bottom},false);
+    update(int(viewWidth)-2*input.rim(), int(bottom-top), overViewport);
     stats.tick(ImGui::GetTime());
     const bool exporting = saving.valid();
-    const bool busy = pending.valid() || exporting || preparingRT.valid();
+    bool busy = pending.valid() || exporting || preparingRT.valid();
+#ifdef TUFF_LIVE
+    busy |= waiting.valid();
+#endif
     ImGui::SetNextWindowPos({0,0});
     ImGui::SetNextWindowSize({w,h});
     ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
@@ -1086,7 +1131,7 @@ struct Viewer : ProjectionSession {
       d->AddRectFilled({0,bottom},{w,h},panel);
       drawLogo(d,29*s,top/2,18*s);
       if (scene) {
-        const bool compact = w < 590*s;
+        const bool compact = w < 698*s;
         const bool disabled = busy || input.locked;
         float right = w-14*s;
         auto action = [&](Action kind, float width, const char* text, const char* help) {
@@ -1099,14 +1144,21 @@ struct Viewer : ProjectionSession {
         if (paused) {
           if (action(Action::Retry,116,"重试渲染","重试渲染")) restoreGpu("",true);
         } else {
+          if (!lab) {
           if (action(Action::Export,118,"导出 PNG","导出 PNG    Ctrl + E")) requestExport = true;
           right -= 8*s;
           if (action(Action::Settings,82,"设置","设置    F2")) settingsOpen = !settingsOpen;
+          }
+#ifdef TUFF_LIVE
+          if (action(Action::Lab,120,lab?"退出模拟":"模拟预览","模拟预览    F4")) {
+            if(lab) endLab(); else loadLab();
+          }
+#endif
           if (action(Action::Fit,82,"取景","自动取景    F")) {
             settingsOpen = false;
             frameRequested = true;
           }
-          if (!busy && !popup && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_E,false)) requestExport = true;
+          if (!lab && !busy && !popup && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_E,false)) requestExport = true;
         }
         choose |= action(Action::Open,82,"打开","打开投影    Ctrl + O");
         const auto& name = scene->filename;
@@ -1134,15 +1186,22 @@ struct Viewer : ProjectionSession {
               d->AddRectFilled({x,y},{std::min(w,x+cell),std::min(bottom,y+cell)},IM_COL32(91,100,112,255));
           }
         }
-        if (display.preview()) d->AddImage(display.preview(),{0,top},{w,bottom});
-        if (!paused && !popup && !busy && !input.locked && overViewport && error.empty() &&
+        if (display.preview()) d->AddImage(display.preview(),{0,top},{viewWidth,bottom});
+#ifdef TUFF_LIVE
+        if(lab && viewWidth<w) {
+          drawLab(viewWidth,top,bottom-top,w-viewWidth);
+          const char* hints=w>820*s?"左键  选取 / 使用     右键  放置     Shift + 左键  移除     中键  吸取     左拖  旋转     右拖  平移     滚轮  缩放":"左键选取    右键放置    Shift + 左键移除";
+          label(16*s,(bottom+h)/2,muted,hints);
+        }
+#endif
+        if (!lab && !paused && !popup && !busy && !input.locked && overViewport && error.empty() &&
             !ImGui::IsAnyItemActive() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
           if (settingsOpen) settingsOpen = false;
           else input.lock();
         }
         if (!busy && debugOpen) drawStats(top, bottom, settingsOpen ? settingsX : w);
         if (!paused && !busy && settingsOpen) drawSettings(settingsX, top, w-settingsX, bottom-top);
-        if (!busy && !paused) drawStatus(w,(bottom+h)/2);
+        if (!lab && !busy && !paused) drawStatus(w,(bottom+h)/2);
       } else {
         label(54*s,top/2,light,"Tuff 投影查看器");
         const char* engine = "Vulkan  /  DDA";
@@ -1196,7 +1255,7 @@ struct Viewer : ProjectionSession {
       label(cx,cy+10*s,light,"正在准备光线追踪",true);
       label(cx,cy+44*s,muted,loadingName.c_str(),true);
     }
-    if (!input.minimal && !busy && !paused && scene) exportDialog(w,h);
+    if (!lab && !input.minimal && !busy && !paused && scene) exportDialog(w,h);
     if (!input.minimal && !busy && error.empty() && ImGui::GetTime() < noticeUntil) {
       const float half = std::min(w/2,ImGui::CalcTextSize(notice.c_str()).x/2+16*s);
       d->AddRectFilled({cx-half,bottom-58*s},{cx+half,bottom-14*s},panel);

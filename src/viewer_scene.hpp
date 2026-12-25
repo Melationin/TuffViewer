@@ -112,6 +112,18 @@ struct Projection {
     dda::Scene scene;
     std::string error;
     if (!dda::loadScene(options, scene, info, error, true, nullptr, 0, progress)) renderFailure(error);
+    upload(scene,progress);
+  }
+
+  explicit Projection(const dda::RenderOptions& options, dda::Scene& live)
+      : source(options) {
+    filename=tuff::vkc::utf8FromWide(options.schematicPath.filename().wstring());
+    cfg.allowPathTracing=false;
+    upload(live,{});
+  }
+
+  void upload(dda::Scene& scene,tuff::vkc::LoadProgress progress) {
+    std::string error;
     fluidFrames = std::move(scene.assets.fluidFrames);
     for (const auto& track : fluidFrames) hasAnimation |= !track.empty();
     entityCount = scene.details.parsedEntityCount;
@@ -133,7 +145,7 @@ struct Projection {
     cfg.width = 1920;
     cfg.height = 1080;
     cfg.ssaa = 1;
-    cfg.shaderDir = options.shaderDir;
+    cfg.shaderDir = source.shaderDir;
     std::array<uint8_t, 16*16*4> lightmap;
     lightmap.fill(255);
     if (!gpu.upload(scene.assets, scene.world, lightmap, cfg, stats, error, &scene.details, progress))

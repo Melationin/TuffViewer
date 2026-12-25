@@ -1892,6 +1892,44 @@ bool GpuRaymarch::prepareRayTracing(std::string& error,bool hardware) {
   return true;
 }
 
+bool GpuRaymarch::replaceVoxels(const RaymarchWorldData& world, std::string& error) {
+  if (!impl_ || impl_->pathCapacity || impl_->hasBrickLights || !world.brickLights.empty()) {
+    error = "Live preview requires an unlit DDA scene";
+    return false;
+  }
+  auto& ctx=*impl_;
+  // draw() has completed its fence. Stage all three buffers before replacing
+  // the descriptors so an allocation error leaves the previous frame usable.
+  AllocatedBuffer fresh[3]{};
+  auto upload=[&](int i,const auto& data) {
+    return ctx.uploadStorageBuffer(data.data(),data.size()*sizeof(data[0]),fresh[i],error);
+  };
+  auto release=[&] {
+    for (auto& b:fresh) if (b.buffer) vmaDestroyBuffer(ctx.allocator,b.buffer,b.allocation);
+  };
+  if (!upload(0,world.sectionGrid) || !upload(1,world.brickMeta) || !upload(2,world.brickVoxels)) {
+    release();
+    return false;
+  }
+  AllocatedBuffer* old[]{&ctx.raymarchGridBuffer,&ctx.raymarchMaskBuffer,&ctx.raymarchVoxelBuffer};
+  for (uint32_t i=0;i<3;++i) {
+    VkDescriptorBufferInfo info{fresh[i].buffer,0,fresh[i].size};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet=ctx.descSet;
+    write.dstBinding=i+1;
+    write.descriptorCount=1;
+    write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo=&info;
+    vkUpdateDescriptorSets(ctx.device,1,&write,0,nullptr);
+    std::swap(fresh[i],*old[i]);
+  }
+  release();
+  ctx.grid = {world.minSecX,world.minSecY,world.minSecZ,
+              world.dimSecX,world.dimSecY,world.dimSecZ,1024u};
+  ctx.historyValid=false;
+  return true;
+}
+
 bool GpuRaymarch::upload(
     const AssetPack& assets,
     RaymarchWorldData& rmWorld,
@@ -2202,6 +2240,10 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     ubo.maxCustomDraws[2] = ctx.coarse.dimZ;
     ubo.maxMeshletsPerBin[2] = std::clamp(cfg.bounceRange, 1u, 256u);
     ubo.maxMeshletsPerBin[3] = uint32_t(std::clamp(cfg.bounceStrength, 0.f, 1.f)*1000.f + .5f);
+  }
+  if (!cfg.rayTracing && cfg.biomeTint != std::array<uint16_t,3>{}) {
+    ubo.maxMeshletsPerBin[2] = cfg.biomeTint[0] | (uint32_t(cfg.biomeTint[1])<<16);
+    ubo.maxMeshletsPerBin[3] = 0x10000u | cfg.biomeTint[2];
   }
   if (!cfg.rayTracing) std::copy(cfg.fluidLayers.begin(), cfg.fluidLayers.end(), ubo.maxCustomDraws);
   // The caller requests history, but a resize, export, or change in visibility,

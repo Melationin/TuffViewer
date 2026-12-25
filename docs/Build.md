@@ -22,6 +22,21 @@ cmake --build build-no-oidn --target tuff_viewer TuffThumb TuffThumbnail --paral
 cmake --install build-no-oidn --component Viewer --prefix build-no-oidn/portable
 ```
 
+## 可选的 TUFF 模拟预览
+
+准备含多区域 `loadLitematicWorld` 的 TUFF 源码、系统 zlib 和 Python 3。在 TUFF 中提前提取 26.1 配方可启用合成器和熔炉。未指定源码目录时只构建查看器原有功能。
+
+```powershell
+$tuff = "F:/source/TuffMC"
+cmake --preset gcc-release -B build-live "-DTUFFMC_SOURCE_DIR=$tuff"
+cmake --build build-live --target tuff_viewer TuffThumb TuffThumbnail live_smoke litematicWorld --parallel 5
+python "$tuff/tests/projection_cli_smoke.py" --generate build-live/samples --exe build-live/tuff-engine/litematicWorld.exe
+./build-live/live_smoke.exe build-live/samples resources/fallback-4x4.zip
+cmake --install build-live --component Viewer --prefix build-live/portable
+```
+
+无配方时在 Python 命令末尾加 `--no-recipes`。可在 `live_smoke` 的参数后追加 W1 V3.1 的 800×83×800 投影路径和输出 PNG 路径，验证 410 区域导入、GPU 渲染及启动后 1,000 GT 的矿车和 TNT 数量。测试不会改写输入文件。
+
 ## 生成发布文件
 
 使用 PowerShell 7、NSIS 3 Unicode 和上述编译环境。将 makensis.exe 放在 PATH 中，或传入 -MakeNSIS 指定其完整路径。

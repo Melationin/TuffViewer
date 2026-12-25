@@ -1,0 +1,31 @@
+#pragma once
+#include <cstdint>
+
+// POD only across the DLL boundary. Pointers to strings belong to TuffLive.
+#ifdef LIVE_IMPLEMENTATION
+#define LIVE_API extern "C" __declspec(dllexport)
+#else
+#define LIVE_API extern "C" __declspec(dllimport)
+#endif
+struct Live;
+struct Cell { int x, y, z; bool operator==(const Cell&) const = default; };
+struct LiveInfo {
+  Cell origin, size, min, max; // inclusive block bounds of loaded columns
+  int64_t tick;
+  int chunks, entities, regions;
+};
+struct Marker { double x,y,z; char label[96]; };
+struct LiveError { char text[512]{}; char warning[256]{}; };
+using VisitSection = void(*)(void*, Cell, const uint32_t*);
+LIVE_API Live* liveOpen(const wchar_t* path, Cell origin, bool humid, LiveError* error);
+LIVE_API void liveClose(Live* sim);
+LIVE_API LiveInfo liveInfo(const Live* sim);
+LIVE_API bool liveStep(Live* sim, int ticks, LiveError* error);
+LIVE_API void liveHumidity(Live* sim, bool humid);
+LIVE_API bool liveSet(Live* sim, Cell p, const char* state, LiveError* error);
+LIVE_API uint32_t liveAt(const Live* sim, Cell p);
+LIVE_API const char* liveState(Live* sim, uint32_t id);
+LIVE_API void liveInspect(Live* sim, Cell p, char* dst, int capacity);
+LIVE_API int liveMarkers(const Live* sim, Marker* dst, int capacity);
+LIVE_API void liveSections(const Live* sim, void* context, VisitSection visit);
+#undef LIVE_API

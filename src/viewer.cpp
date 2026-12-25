@@ -477,6 +477,12 @@ struct Viewer : ProjectionSession {
     return moved;
   }
 
+  void suspendSimulation() {
+#ifdef TUFF_LIVE
+    if(sim) sim->runAt(0);
+#endif
+  }
+
   void update(int w, int h, bool overViewport) {
     if (orbitBeforeFlight && !input.locked) {
       camera = *orbitBeforeFlight;
@@ -528,7 +534,10 @@ struct Viewer : ProjectionSession {
     }
     if (!popup && !pending.valid() && !input.dropped.empty()) open(std::exchange(input.dropped, {}));
     const auto ticks = std::exchange(input.ticks, 0.f);
-    if (!scene || pending.valid() || paused) return;
+    if (!scene || pending.valid() || paused) {
+      suspendSimulation();
+      return;
+    }
     if (quality.rayTracing && !scene->gpu.rayTracingReady(quality.hardwareRT)) {
       input.unlock();
       try {
@@ -565,13 +574,16 @@ struct Viewer : ProjectionSession {
 #ifdef TUFF_LIVE
     if (lab) {
       if (!fit && controls && input.locked) labClick(w,h);
-      if(running && sim && !waiting.valid() && !popup && input.focused) {
-        const double now=ImGui::GetTime();
-        if(now>=due) {
-          int count=std::min(4,1+int((now-due)*rate));
-          due=std::max(now,due)+double(count)/rate;
-          liveChange(count);
-        }
+      if(sim && !waiting.valid()) {
+        try {
+          sim->runAt(running && !popup && input.focused ? rate : 0);
+          if(sim->refresh(scene->source,scene)) dirty=true;
+        } catch(const DeviceLost& e) {restoreGpu(e.what());return;}
+          catch(const std::exception& e) {
+            running=false;
+            dirty=true;
+            liveMessage=e.what();
+          }
       }
     }
 #endif
@@ -1361,8 +1373,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) try {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
-    if (shown && IsIconic(window)) { WaitMessage(); continue; }
+    if (shown && IsIconic(window)) {
+      app.suspendSimulation();
+      WaitMessage();
+      continue;
+    }
     if (!display.begin()) {
+      app.suspendSimulation();
       input.unlock();
       MsgWaitForMultipleObjectsEx(0,nullptr,250,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
       continue;

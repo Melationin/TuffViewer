@@ -7,6 +7,21 @@ using namespace viewer;
 static void check(bool ok,const char* why) {
   if(!ok) throw std::runtime_error(why);
 }
+// Compare the render-side state against a fresh scan, including air in
+// populated sections. The page count also catches stale emptied sections.
+static void checkMirror(LiveSession& sim) {
+  struct Scan {const LiveGrid* grid; unsigned pages=0; bool mismatch=false;} scan{sim.view()};
+  liveSections(sim.get(),&scan,[](void* context,Cell p,const uint32_t* ids) {
+    auto& s=*static_cast<Scan*>(context);
+    bool used=false;
+    for(int i=0;i<4096;++i) {
+      used|=ids[i]!=0;
+      if(s.grid->at({p.x+(i&15),p.y+(i>>8),p.z+((i>>4)&15)})!=ids[i]) s.mismatch=true;
+    }
+    if(used) ++s.pages;
+  });
+  check(!scan.mismatch && scan.pages==scan.grid->data.brickCount,"incremental mirror differs from world");
+}
 int wmain(int argc,wchar_t** argv) try {
   if(argc!=3 && argc!=5) throw std::runtime_error("live_smoke <fixture-dir> <asset-zip> [<W1-file> <snapshot.png>]");
   dda::RenderOptions src;
@@ -118,6 +133,51 @@ int wmain(int argc,wchar_t** argv) try {
     liveInspect(multi.get(),p,label,sizeof label);
     check(std::string(label).find("stone × 2")!=std::string::npos,label);
   }
+  {
+    using namespace std::chrono_literals;
+    LiveSession threaded(path(L"boundary.litematic"),{15,64,0},0);
+    std::unique_ptr<Projection> scene;
+    threaded.refresh(src,scene);
+    threaded.startWorker();
+    auto waitFor=[&](uint64_t command) {
+      auto deadline=std::chrono::steady_clock::now()+5s;
+      while(threaded.ack<command) {
+        check(std::chrono::steady_clock::now()<deadline,"worker timeout");
+        threaded.refresh(src,scene);
+        std::this_thread::sleep_for(1ms);
+      }
+    };
+    const Cell top{31,319,15}, bottom{0,-64,0}, lamp{16,64,0};
+    auto* grid=threaded.view();
+    const auto initial=grid->blocks;
+    waitFor(threaded.set(top,"stone"));
+    check(grid->at(top) && grid->blocks==initial+1,"new section");
+    waitFor(threaded.set(top,"air"));
+    check(!grid->at(top) && grid->blocks==initial,"section emptied");
+    // Hold the first pending frame. Neither the tick loop nor writes should
+    // need a renderer acknowledgement to make progress.
+    threaded.runAt(40);
+    threaded.set({15,64,0},"redstone_block");
+    threaded.set(bottom,"stone");
+    threaded.set(bottom,"air");
+    threaded.set(bottom,"stone");
+    std::this_thread::sleep_for(220ms);
+    threaded.runAt(0);
+    waitFor(threaded.step(1));
+    auto tick=threaded.info().tick;
+    check(tick>=4,"worker blocked by unconsumed frame");
+    check(grid->at(bottom) && !grid->at(top) && grid->blocks==initial+1,"merged edits and page reuse");
+    check(std::string_view(liveState(grid,grid->at(lamp))).find("lit=true")!=std::string_view::npos,
+          "threaded cross-chunk lamp");
+    std::this_thread::sleep_for(80ms);
+    threaded.set({15,64,0},"air");
+    waitFor(threaded.step(1));
+    check(threaded.info().tick==tick+1,"paused single step");
+    waitFor(threaded.step(20));
+    check(threaded.info().tick==tick+21 && !grid->at({15,64,0}) &&
+          std::string_view(liveState(grid,grid->at(lamp))).find("lit=false")!=std::string_view::npos,
+          "paused multi-step and delayed lamp");
+  }
   LiveSession boundary(path(L"boundary.litematic"),{15,64,0},0);
   boundary.set({15,64,0},"redstone_block");
   check(std::string(liveState(boundary.get(),liveAt(boundary.get(),{16,64,0}))).find("lit=true")!=std::string::npos,
@@ -204,7 +264,13 @@ int wmain(int argc,wchar_t** argv) try {
       if(step%25!=0) continue;
       std::cout<<"GT="<<st.tick<<" entities="<<n<<" carts="<<count("矿车")<<" TNT="<<count("TNT")
                <<" falling="<<count("下落方块")<<std::endl;
-      if(noWall) check(count("矿车")==0,"unexpected cart");
+      if(noWall) {
+        check(count("矿车")==0 && count("TNT")==931,"no-wall cart/TNT checkpoint");
+        if(step<100) {
+          eater.refresh(src,scene);
+          checkMirror(eater);
+        }
+      }
       else check(count("矿车")==133 && count("TNT")== (step==100?1064:0),"W1 minecart/TNT checkpoint");
       if(step==100) {
         std::map<std::string,int> groups;
@@ -216,6 +282,7 @@ int wmain(int argc,wchar_t** argv) try {
     std::cout<<"Peak primed TNT (10 GT samples)="<<peakTnt<<std::endl;
     check(peakTnt>0,"no TNT fired");
     check(eater.refresh(src,scene),"W1 changed after startup");
+    checkMirror(eater);
     check(scene->draw(view,1600,900,false,Quality{},false)!=nullptr,"W1 updated render");
     if(noWall) {
       check(scene->entityCount==931 && scene->stats.entityTriangles==931*12,"all TNT cube faces submitted");

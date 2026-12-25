@@ -48,6 +48,7 @@ Live* liveOpen(const wchar_t* path, Cell p, bool humid, LiveError* error) {
           static_cast<long long>(version),kLitematicTargetDataVersion);
       });
     result->world().setHumidBiome(humid);
+    result->world().trackBlockChanges(true);
   })) return nullptr;
   return result.release();
 }
@@ -178,6 +179,11 @@ int liveEntities(const Live* sim,LiveEntity* dst,int capacity) {
     if(label) std::snprintf(m.label,sizeof m.label,"%s",label);
   }
   return n;
+}
+void liveDrainChanges(Live* sim,void* context,VisitChange visit) {
+  sim->world().drainBlockChanges([&](Pos p,BlockState::Id id) {
+    visit(context,{p.x,p.y,p.z},id);
+  });
 }
 void liveSections(const Live* sim,void* context,VisitSection visit) {
   uint32_t ids[4096];

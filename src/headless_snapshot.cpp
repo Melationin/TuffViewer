@@ -1946,6 +1946,49 @@ bool GpuRaymarch::replaceInstances(const std::vector<EntityInstanceGpu>& instanc
   return true;
 }
 
+// Live previews reserve fixed 16-bit pages in device-local storage. draw()
+// completes its fence before returning, so only touched slots need a transfer.
+bool GpuRaymarch::patchVoxels(const RaymarchWorldData& world,
+                               const std::vector<uint32_t>& cells,
+                               const std::vector<uint32_t>& slots, std::string& error) {
+  if (!impl_ || impl_->pathCapacity || impl_->hasBrickLights) {
+    error="Live voxel updates require a DDA scene";
+    return false;
+  }
+  if (cells.empty() && slots.empty()) return true;
+  auto& ctx=*impl_;
+  if (world.brickMeta.size()*sizeof(RaymarchBrickMeta)>ctx.raymarchMaskBuffer.size ||
+      world.brickVoxels.size()*sizeof(uint32_t)>ctx.raymarchVoxelBuffer.size)
+    return replaceVoxels(world,error);
+  for (auto cell:cells) {
+    if (cell>=world.sectionGrid.size() || (VkDeviceSize(cell)+1)*4>ctx.raymarchGridBuffer.size) {
+      error="Invalid section grid delta";return false;
+    }
+  }
+  for (auto slot:slots) {
+    if (slot>=world.brickMeta.size() || (size_t(slot)+1)*2048>world.brickVoxels.size()) {
+      error="Invalid voxel page delta";return false;
+    }
+  }
+  if (!ctx.beginCmd(error)) return false;
+  for (auto cell:cells)
+    vkCmdUpdateBuffer(ctx.cmd,ctx.raymarchGridBuffer.buffer,VkDeviceSize(cell)*4,
+                      4,&world.sectionGrid[cell]);
+  for (auto slot:slots) {
+    vkCmdUpdateBuffer(ctx.cmd,ctx.raymarchMaskBuffer.buffer,VkDeviceSize(slot)*16,
+                      16,&world.brickMeta[slot]);
+    vkCmdUpdateBuffer(ctx.cmd,ctx.raymarchVoxelBuffer.buffer,VkDeviceSize(slot)*8192,
+                      8192,world.brickVoxels.data()+size_t(slot)*2048);
+  }
+  for (auto buffer:{ctx.raymarchGridBuffer.buffer,ctx.raymarchMaskBuffer.buffer,
+                   ctx.raymarchVoxelBuffer.buffer})
+    cmdBufferBarrier(ctx.cmd,buffer,VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_READ_BIT);
+  ctx.historyValid=ctx.entityCacheValid=false;
+  return ctx.submitAndWait(error);
+}
+
 bool GpuRaymarch::replaceVoxels(const RaymarchWorldData& world, std::string& error) {
   if (!impl_ || impl_->pathCapacity || impl_->hasBrickLights || !world.brickLights.empty()) {
     error = "Live preview requires an unlit DDA scene";

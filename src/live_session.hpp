@@ -1,6 +1,7 @@
 #pragma once
 #include "live_api.hpp"
 #include "live_models.hpp"
+#include "live_grid.hpp"
 #include "viewer_scene.hpp"
 #include "schematic_loader.hpp"
 #include <optional>
@@ -50,8 +51,8 @@ struct Sight {
     sy=float(halfH-focal*dot(up)/depth);
     return true;
   }
-  std::optional<LiveHit> aim(Live* sim) const { return pick(sim,halfW,halfH); }
-  std::optional<LiveHit> pick(Live* sim,double mx,double my) const {
+  template<class View> std::optional<LiveHit> aim(View* sim) const { return pick(sim,halfW,halfH); }
+  template<class View> std::optional<LiveHit> pick(View* sim,double mx,double my) const {
     // Intersect the loaded columns first so even distant cameras work.
     auto info=liveInfo(sim);
     int lo[]{info.min.x,info.min.y,info.min.z},hi[]{info.max.x,info.max.y,info.max.z};
@@ -93,7 +94,7 @@ struct Sight {
 enum class BlockAction { Break, Use, Place, Pick };
 struct BlockTarget { BlockAction action; Cell pos; };
 
-inline BlockTarget targetBlock(Live* sim, LiveHit hit, int button, bool sneak) {
+template<class View> BlockTarget targetBlock(View* sim, LiveHit hit, int button, bool sneak) {
   if(button==0) return {BlockAction::Break,hit.block};
   if(button==2) return {BlockAction::Pick,hit.block};
   std::string_view name=liveState(sim,liveAt(sim,hit.block));
@@ -110,12 +111,17 @@ class LiveSession {
   std::unordered_map<uint32_t,uint16_t> models{{0,0}};
   uint32_t atlasCount=0;
   bool first=true;
-  using Pages=std::unordered_map<uint64_t,std::array<uint32_t,4096>>;
-  Pages previous;
+  LiveGrid mirror;
+  LiveCapture capture;
+  std::unique_ptr<LiveWorker> worker;
+  Cell inspected{},requested{};
+  std::string description;
+  int sentRate=0;
+  bool retry=false;
   LiveModels liveModels;
   uint16_t model(uint32_t id) {
     if (auto i=models.find(id); i!=models.end()) return i->second;
-    std::string spec=liveState(get(),id);
+    std::string spec=liveState(&mirror,id);
     auto bracket=spec.find('[');
     auto name=spec.substr(0,bracket);
     std::vector<std::pair<std::string,std::string>> props;
@@ -161,8 +167,25 @@ class LiveSession {
   }
 public:
   int biome=0;
-  Live* get() const {return handle.get();}
-  LiveInfo info() const {return liveInfo(get());}
+  Live* get() const {
+    if(worker) throw std::logic_error("Simulation thread owns this world");
+    return handle.get();
+  }
+  LiveInfo info() const {return worker?mirror.info:liveInfo(get());}
+  const LiveGrid* view() const {return &mirror;}
+  uint64_t ack=0;
+  double mspt=0;
+  void startWorker() {
+    if(worker || first) throw std::logic_error("Initial snapshot required");
+    worker=std::make_unique<LiveWorker>(handle.get(),std::move(capture),requested);
+  }
+  void runAt(int rate) {
+    if(worker && rate!=sentRate) {worker->rate(rate);sentRate=rate;}
+  }
+  std::string inspect(Cell p) {
+    if(worker && requested!=p) {worker->inspect(p);requested=p;}
+    return inspected==p?description:liveState(&mirror,mirror.at(p));
+  }
   const auto& entities() const {return liveModels.entities();}
   LiveSession(const dda::RenderOptions& src, Cell dest, int preset, std::string* notice=nullptr):biome(preset) {
     if(_wcsicmp(src.schematicPath.extension().c_str(),L".litematic"))
@@ -171,93 +194,76 @@ public:
     handle.reset(liveOpen(src.schematicPath.c_str(),dest,biomes[biome].humid,&e));
     if(notice) *notice=e.warning;
     if(!handle) throw std::runtime_error(e.text);
+    mirror.initialize(liveInfo(get()));
+    requested=dest;
     if(!baker.init(src.clientJarPath,{})) throw std::runtime_error("无法加载方块材质");
   }
   void setBiome(int i,Projection& scene) {
     biome=i;
-    liveHumidity(get(),biomes[i].humid);
+    if(worker) worker->humidity(biomes[i].humid);
+    else liveHumidity(get(),biomes[i].humid);
     scene.cfg.biomeTint=biomes[i].tint(baker.colormaps());
     scene.passCount=0;
   }
-  void set(Cell p,const char* state) {
+  uint64_t set(Cell p,const char* state) {
+    if(worker) return worker->set(p,state);
     LiveError e;
     if(!liveSet(get(),p,state,&e)) throw std::runtime_error(e.text);
+    return 0;
   }
-  void step(int n) {
+  uint64_t step(int n) {
+    if(worker) {sentRate=0;return worker->step(n);}
     LiveError e;
     if(!liveStep(get(),n,&e)) throw std::runtime_error(e.text);
+    return 0;
   }
   bool refresh(const dda::RenderOptions& src,std::unique_ptr<Projection>& target) {
     using namespace tuff::vkc;
-    // Reuse CPU pages. Do not rebuild a GPU scene on a tick without edits.
-    struct Scan {
-      Pages* pages;
-      std::vector<uint64_t> keys;
-      bool changed=false;
-      std::exception_ptr error;
-    } scan{&previous};
-    liveSections(get(),&scan,[](void* opaque,Cell p,const uint32_t* ids){
-      auto& s=*static_cast<Scan*>(opaque);
-      if(s.error) return;
-      try {
-        const auto key=packSectionKey(p.x>>4,p.y>>4,p.z>>4);
-        s.keys.push_back(key);
-        auto [it,newPage]=s.pages->try_emplace(key);
-        auto& page=it->second;
-        if(newPage || !std::equal(page.begin(),page.end(),ids)){
-          std::copy_n(ids,4096,page.data()); s.changed=true;
-        }
-      } catch(...) {s.error=std::current_exception();}
-    });
-    if(scan.error) std::rethrow_exception(scan.error);
-    const auto stats=info();
-    const bool entityChange=liveModels.collect(get(),stats);
-    if(!first && target && !scan.changed && scan.keys.size()==previous.size() && !liveModels.dirtyAtlas()) {
-      if(!entityChange) return false;
-      first=true;
-      liveModels.upload(*target);
+    std::optional<LiveFrame> next;
+    if(worker) next=worker->take();
+    else next=capture.capture(get(),requested,first);
+    if(!next && !retry) return false;
+    std::string failure;
+    bool entityChange=false;
+    const bool recovering=retry;
+    retry=true;
+    if(next) {
+      ack=next->ack;
+      mspt=next->mspt;
+      inspected=next->inspected;
+      description=next->description;
+      failure=std::move(next->error);
+      mirror.apply(*next,[this](uint32_t id){return model(id);});
+      entityChange=liveModels.collect(next->entities);
       first=false;
-      return true;
     }
-    first=true;
-    if(previous.size()!=scan.keys.size()) {
-      std::sort(scan.keys.begin(),scan.keys.end());
-      std::erase_if(previous,[&](const auto& kv){
-        return !std::binary_search(scan.keys.begin(),scan.keys.end(),kv.first);
-      });
-    }
-    LoadedSchematic sch;
-    auto& region=sch.regions.emplace_back();
-    uint64_t count=0;
-    for(const auto& [key,page]:previous) {
-      uint16_t buf[4096];
-      for(int i=0;i<4096;++i){
-        buf[i]=model(page[i]); count+=buf[i]!=0;
-      }
-      auto packed=PackedSection::packFrom(buf);
-      if(!packed.isUniformAir()) region.sections.emplace(key,std::move(packed));
-    }
-    auto [p,n,lo,hi,gt,chunks,entityCount,regions]=stats;
-    dda::Scene world;
-    world.bounds={p.x,p.y,p.z,p.x+n.x-1,p.y+n.y-1,p.z+n.z-1};
-    std::string err;
-    if(!dda::packLiveScene(sch,world.world,err)) renderFailure(err);
-    const bool rebuild=!target || atlasCount!=baker.internedStateCount() || liveModels.dirtyAtlas();
+    const bool blockChange=!mirror.changedGrid.empty() || !mirror.changedPages.empty();
+    const bool rebuild=recovering || !target || atlasCount!=baker.internedStateCount() || liveModels.dirtyAtlas();
+    auto [p,n,lo,hi,gt,chunks,entityCount,regions]=mirror.info;
     if(rebuild) {
+      dda::Scene world;
+      world.bounds={p.x,p.y,p.z,p.x+n.x-1,p.y+n.y-1,p.z+n.z-1};
+      world.world=mirror.data;
       liveModels.prepare(baker);
       world.assets=baker.finalizeAssetPack();
       liveModels.bake(world,baker,p);
       target=std::make_unique<Projection>(src,world);
       atlasCount=baker.internedStateCount();
-      setBiome(biome,*target);
-    } else if(!target->gpu.replaceVoxels(world.world,err)) renderFailure(err);
-    target->passCount=0;
+      target->cfg.biomeTint=biomes[biome].tint(baker.colormaps());
+    } else if(blockChange) {
+      std::string error;
+      if(!target->gpu.patchVoxels(mirror.data,mirror.changedGrid,mirror.changedPages,error))
+        renderFailure(error);
+    }
+    const bool changed=rebuild || blockChange || entityChange;
+    if(changed) target->passCount=0;
     target->info.sizeX=n.x;target->info.sizeY=n.y;target->info.sizeZ=n.z;
-    target->info.nonAirBlocks=count;
+    target->info.nonAirBlocks=mirror.blocks;
     if(rebuild || entityChange) liveModels.upload(*target);
     target->entityCount=entityCount;
-    first=false;
-    return true;
+    retry=false;
+    if(!failure.empty()) {sentRate=0;throw std::runtime_error(failure);}
+    return changed;
   }
 };
 } // namespace viewer

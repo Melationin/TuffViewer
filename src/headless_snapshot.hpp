@@ -108,6 +108,8 @@ class GpuRaymarch {
               const HeadlessSnapshotConfig& capacity, HeadlessSnapshotStats& stats,
               std::string& error, EntityRenderScene* details = nullptr, LoadProgress progress = {});
   // DDA-only, synchronous preview. Keeps device, atlas and pipelines alive.
+  bool patchVoxels(const RaymarchWorldData& world, const std::vector<uint32_t>& cells,
+                   const std::vector<uint32_t>& slots, std::string& error);
   bool replaceVoxels(const RaymarchWorldData& world, std::string& error);
   // Only for live scenes whose meshes and texture atlas have already been uploaded.
   bool replaceInstances(const std::vector<EntityInstanceGpu>& instances,

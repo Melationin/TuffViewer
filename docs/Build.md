@@ -24,7 +24,7 @@ cmake --install build-no-oidn --component Viewer --prefix build-no-oidn/portable
 
 ## 可选的 TUFF 模拟预览
 
-准备含多区域 `loadLitematicWorld` 的 TUFF 源码、系统 zlib 和 Python 3。在 TUFF 中提前提取 26.1 配方可启用合成器和熔炉。未指定源码目录时只构建查看器原有功能。
+准备含多区域 `loadLitematicWorld` 和增量接口 `trackBlockChanges`、`drainBlockChanges` 的 TUFF 源码、系统 zlib 和 Python 3。在 TUFF 中提前提取 26.1 配方可启用合成器和熔炉。未指定源码目录时只构建查看器原有功能。请将同一次构建的查看器和 TuffLive.dll 配套使用。
 
 ```powershell
 $tuff = "F:/source/TuffMC"

@@ -1,5 +1,5 @@
 // Included inside Viewer. Keep the static preview intact while editing a
-// separate, disposable simulation. Only the window thread advances that world.
+// separate, disposable simulation. The worker owns all world reads and writes after initial upload.
 struct Ready {
   std::string versionNotice, failure;
   std::unique_ptr<LiveSession> sim;
@@ -11,7 +11,7 @@ std::unique_ptr<LiveSession> sim;
 Camera originalCamera;
 Quality originalQuality;
 bool running=false, markers=false;
-double due=0;
+
 int rate=20, preset=0;
 int anchor[3]{0,64,0}, cursor[3]{0,64,0};
 char brush[256]="redstone_block";
@@ -35,6 +35,7 @@ void loadLab() {
   input.unlock();
   liveMessage.clear();
   settingsOpen=running=false;
+  if(sim) sim->runAt(0);
   lab=true;
   try {
     waiting=std::async(std::launch::async,[src=scene->source,dest=Cell{anchor[0],anchor[1],anchor[2]},choice=preset]{
@@ -55,6 +56,7 @@ void pollLab() {
     notice=std::move(r.versionNotice);
     noticeUntil=ImGui::GetTime()+(notice.empty()?0:7);
     if(!r.failure.empty()) {liveMessage=std::move(r.failure);return;}
+    r.sim->startWorker();
     if(!original) {
       original=std::move(scene);
       originalCamera=camera;
@@ -76,8 +78,7 @@ void liveChange(int n,Cell pos={},const char* state=nullptr) {
     liveMessage.clear();
     if(n) sim->step(n);
     else sim->set(pos,state);
-    if(sim->refresh(scene->source,scene)) dirty=true;
-    scene->entityCount=sim->info().entities;
+
   } catch(const DeviceLost& e) {restoreGpu(e.what());}
     catch(const std::exception& e) {running=false;liveMessage=e.what();}
 }
@@ -88,9 +89,9 @@ void labClick(int w,int h) {
                    ImGui::IsMouseClicked(ImGuiMouseButton_Right)?1:
                    ImGui::IsMouseClicked(ImGuiMouseButton_Middle)?2:-1;
   if(button<0) return;
-  auto hit=Sight(camera,w,h).aim(sim->get());
+  auto hit=Sight(camera,w,h).aim(sim->view());
   if(!hit) return;
-  auto [action,p]=targetBlock(sim->get(),*hit,button,ImGui::GetIO().KeyShift);
+  auto [action,p]=targetBlock(sim->view(),*hit,button,ImGui::GetIO().KeyShift);
   if(action==BlockAction::Place && p==hit->block) return;
   cursor[0]=p.x; cursor[1]=p.y; cursor[2]=p.z;
   switch(action) {
@@ -98,7 +99,7 @@ void labClick(int w,int h) {
     case BlockAction::Place: liveChange(0,p,brush); break;
     case BlockAction::Use: liveChange(0,p); break;
     case BlockAction::Pick:
-      std::snprintf(brush,sizeof brush,"%s",liveState(sim->get(),liveAt(sim->get(),p)));
+      std::snprintf(brush,sizeof brush,"%s",liveState(sim->view(),liveAt(sim->view(),p)));
       break;
   }
 }
@@ -113,7 +114,7 @@ void drawLab(float width,float top,float height,float side) {
     auto mouse=input.locked?ImVec2{width/2,top+height/2}:ImGui::GetIO().MousePos;
     std::optional<LiveHit> hit;
     if(input.locked && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup))
-      hit=sight.aim(sim->get());
+      hit=sight.aim(sim->view());
     d->PushClipRect({0,top},{width,top+height},true);
     auto p=hit?hit->block:cell();
     ImVec2 corners[8];bool visible[8];
@@ -148,7 +149,7 @@ void drawLab(float width,float top,float height,float side) {
     }
     if(hit){
       char pos[320];
-      std::snprintf(pos,sizeof pos,"%d  %d  %d    %s",p.x,p.y,p.z,liveState(sim->get(),liveAt(sim->get(),p)));
+      std::snprintf(pos,sizeof pos,"%d  %d  %d    %s",p.x,p.y,p.z,liveState(sim->view(),liveAt(sim->view(),p)));
       d->AddRectFilled({12*s,top+12*s},{32*s+ImGui::CalcTextSize(pos).x,top+42*s},IM_COL32(15,21,28,222),4*s);
       d->AddText({22*s,top+18*s},light,pos);
     }
@@ -195,7 +196,7 @@ void drawLab(float width,float top,float height,float side) {
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered,IM_COL32(162,244,211,255));
       ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(13,40,36,255));
       if(ImGui::Button(running?"暂停":"运行",{col,34*s})) {
-        running=!running;due=ImGui::GetTime();
+        running=!running;
       }
       ImGui::PopStyleColor(3);
       ImGui::SameLine();
@@ -204,6 +205,7 @@ void drawLab(float width,float top,float height,float side) {
       if(ImGui::Button("+20 GT",{col,34*s})){running=false;liveChange(20);}
       ImGui::SetNextItemWidth(full);
       ImGui::SliderInt("##tps",&rate,1,40,"目标速度  %d TPS",ImGuiSliderFlags_AlwaysClamp);
+      if(sim->mspt>0) ImGui::TextDisabled("模拟耗时  %.2f ms / GT",sim->mspt);
     }
     header("投影放置");
     coords("origin",anchor);
@@ -242,9 +244,7 @@ void drawLab(float width,float top,float height,float side) {
       if(ImGui::Button("移除",{(full-14*s)/3,0})) liveChange(0,cell(),"air");
       ImGui::SameLine();
       if(ImGui::Button("使用",{(full-14*s)/3,0})) liveChange(0,cell());
-      char desc[1024]{};
-      liveInspect(sim->get(),cell(),desc,sizeof desc);
-      ImGui::TextWrapped("%s",desc);
+      ImGui::TextWrapped("%s",sim->inspect(cell()).c_str());
       if(ImGui::Checkbox("实体模型",&quality.entities)) dirty=true;
       ImGui::SameLine();
       ImGui::Checkbox("标记",&markers);

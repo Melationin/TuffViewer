@@ -16,7 +16,7 @@ class LiveModels {
   std::vector<tuff::vkc::SchematicEntity> prototypes;
   std::unordered_map<std::string,size_t> types;
   std::vector<std::vector<Part>> parts;
-  std::vector<LiveEntity> current, scratch;
+  std::vector<LiveEntity> current;
   std::vector<size_t> indices;
   std::vector<std::vector<Instance>> byMesh;
   std::vector<Instance> packed;
@@ -66,9 +66,7 @@ class LiveModels {
 public:
   const std::vector<LiveEntity>& entities() const {return current;}
   bool dirtyAtlas() const {return needsBake;}
-  bool collect(Live* sim,LiveInfo info) {
-    scratch.resize(info.entities);
-    scratch.resize(liveEntities(sim,scratch.data(),info.entities));
+  bool collect(std::vector<LiveEntity>& scratch) {
     if(scratch==current) return false;
     indices.clear();
     for(const auto& e:scratch) indices.push_back(intern(e));

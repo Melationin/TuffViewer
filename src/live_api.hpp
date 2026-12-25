@@ -23,6 +23,8 @@ struct LiveEntity {
   bool operator==(const LiveEntity&) const = default;
 };
 struct LiveError { char text[512]{}; char warning[256]{}; };
+using VisitChange = void(*)(void*, Cell, uint32_t);
+LIVE_API void liveDrainChanges(Live* sim,void* context,VisitChange visit);
 using VisitSection = void(*)(void*, Cell, const uint32_t*);
 LIVE_API Live* liveOpen(const wchar_t* path, Cell origin, bool humid, LiveError* error);
 LIVE_API void liveClose(Live* sim);

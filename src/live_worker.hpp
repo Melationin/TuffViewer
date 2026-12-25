@@ -12,6 +12,8 @@
 #include <vector>
 
 namespace viewer {
+inline constexpr int maxLiveTps=5000;
+
 struct BlockDelta {Cell pos; uint32_t id;};
 struct LiveFrame {
   LiveInfo info{};
@@ -74,6 +76,9 @@ class LiveWorker {
   Node* tail=head.get();
   std::counting_semaphore<> wake{0};
   std::atomic<bool> stopping=false, failed=false, published=false;
+  // The UI samples this independently of frame delivery. Manual steps do
+  // not contribute to automatic throughput.
+  std::atomic<uint64_t> completed{0};
   LiveFrame output;
   uint64_t submitted=0;
   std::exception_ptr failure;
@@ -120,6 +125,8 @@ class LiveWorker {
         switch(cmd.op) {
           case Op::Rate:
             if(!rate && cmd.value) due=Clock::now();
+            else if(cmd.value>rate)
+              due=std::min(due,Clock::now()+std::chrono::nanoseconds(1000000000/cmd.value));
             rate=cmd.value;
             break;
           case Op::Step:
@@ -142,12 +149,13 @@ class LiveWorker {
         continue;
       } else {
         const auto start=Clock::now();
-        liveStep(world,1,&e);
+        if(liveStep(world,1,&e)) completed.fetch_add(1,std::memory_order_relaxed);
         const auto dt=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         cost=cost==0?dt:cost*.9+dt*.1;
         const auto interval=std::chrono::nanoseconds(1000000000/rate);
-        // Drop accumulated wall-clock debt on overload, never simulation ticks.
-        due=std::max(due+interval,start);
+        // Windows waits can oversleep several sub-millisecond intervals.
+        // Preserve a short catch-up window without building unbounded debt.
+        due=std::max(due+interval,start-std::chrono::milliseconds(16));
         changed=true;
       }
       if(e.text[0]) {rate=0;error=e.text;}
@@ -165,7 +173,8 @@ public:
     thread.join();
     while(advance()) {}
   }
-  uint64_t rate(int n){return push(Op::Rate,std::clamp(n,0,40));}
+  uint64_t automaticTicks() const {return completed.load(std::memory_order_relaxed);}
+  uint64_t rate(int n){return push(Op::Rate,std::clamp(n,0,maxLiveTps));}
   uint64_t step(int n){return push(Op::Step,n);}
   uint64_t set(Cell p,const char* s){return push(s?Op::Write:Op::Use,0,p,s?s:"");}
   uint64_t humidity(bool humid){return push(Op::Biome,humid);}

@@ -204,8 +204,14 @@ void drawLab(float width,float top,float height,float side) {
       ImGui::SameLine();
       if(ImGui::Button("+20 GT",{col,34*s})){running=false;liveChange(20);}
       ImGui::SetNextItemWidth(full);
-      ImGui::SliderInt("##tps",&rate,1,40,"目标速度  %d TPS",ImGuiSliderFlags_AlwaysClamp);
-      if(sim->mspt>0) ImGui::TextDisabled("模拟耗时  %.2f ms / GT",sim->mspt);
+      ImGui::SliderInt("##tps",&rate,1,maxLiveTps,"目标速度  %d TPS",
+                       ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+      if(ImGui::IsItemHovered()) ImGui::SetTooltip("按住 Ctrl 单击可输入精确速度");
+      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(mint),"实时 TPS  %.1f",sim->actualTps());
+      if(sim->mspt>0) {
+        ImGui::SameLine(0,16*s);
+        ImGui::TextDisabled("%.2f ms / GT",sim->mspt);
+      }
     }
     header("投影放置");
     coords("origin",anchor);

@@ -4,6 +4,7 @@
 #include "live_grid.hpp"
 #include "viewer_scene.hpp"
 #include "schematic_loader.hpp"
+#include <deque>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
@@ -105,6 +106,31 @@ template<class View> BlockTarget targetBlock(View* sim, LiveHit hit, int button,
   return {BlockAction::Place,hit.adjacent};
 }
 
+// Measure completed ticks over roughly one second of wall time. Sampling
+// from the UI keeps timing and smoothing out of the simulation loop.
+class LiveThroughput {
+  using Clock=std::chrono::steady_clock;
+  struct Sample {Clock::time_point time; uint64_t ticks;};
+  std::deque<Sample> samples;
+  double value=0;
+public:
+  void reset(uint64_t ticks) {
+    samples.clear();
+    samples.push_back({Clock::now(),ticks});
+    value=0;
+  }
+  double read(uint64_t ticks) {
+    const auto now=Clock::now();
+    if(samples.empty() || now-samples.back().time<std::chrono::milliseconds(200)) return value;
+    const auto cutoff=now-std::chrono::seconds(1);
+    while(samples.size()>1 && samples[1].time<=cutoff) samples.pop_front();
+    const auto& base=samples.front();
+    value=double(ticks-base.ticks)/std::chrono::duration<double>(now-base.time).count();
+    samples.push_back({now,ticks});
+    return value;
+  }
+};
+
 class LiveSession {
   std::unique_ptr<Live,decltype(&liveClose)> handle{nullptr,liveClose};
   tuff::vkc::ModelBaker baker;
@@ -116,6 +142,7 @@ class LiveSession {
   std::unique_ptr<LiveWorker> worker;
   Cell inspected{},requested{};
   std::string description;
+  LiveThroughput throughput;
   int sentRate=0;
   bool retry=false;
   LiveModels liveModels;
@@ -182,7 +209,15 @@ public:
     worker=std::make_unique<LiveWorker>(handle.get(),std::move(capture),requested);
   }
   void runAt(int rate) {
-    if(worker && rate!=sentRate) {worker->rate(rate);sentRate=rate;}
+    if(!worker) return;
+    rate=std::clamp(rate,0,maxLiveTps);
+    if(rate==sentRate) return;
+    if(!sentRate && rate) throughput.reset(worker->automaticTicks());
+    worker->rate(rate);
+    sentRate=rate;
+  }
+  double actualTps() {
+    return worker && sentRate ? throughput.read(worker->automaticTicks()) : 0;
   }
   std::string inspect(Cell p) {
     if(worker && requested!=p) {worker->inspect(p);requested=p;}

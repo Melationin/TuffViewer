@@ -167,8 +167,10 @@ int wmain(int argc,wchar_t** argv) try {
       threaded.set(bottom,"air");
     }
     threaded.set(bottom,"stone");
-    std::this_thread::sleep_for(220ms);
+    std::this_thread::sleep_for(250ms);
+    check(threaded.actualTps()>0,"TPS should advance with an unconsumed frame");
     threaded.runAt(0);
+    check(threaded.actualTps()==0,"paused TPS");
     waitFor(threaded.step(1));
     auto tick=threaded.info().tick;
     check(tick>=4,"worker blocked by unconsumed frame");
@@ -184,6 +186,17 @@ int wmain(int argc,wchar_t** argv) try {
     check(threaded.info().tick==tick+21 && !grid->at({15,64,0}) &&
           std::string_view(liveState(grid,grid->at(lamp))).find("lit=false")!=std::string_view::npos,
           "paused multi-step and delayed lamp");
+    check(threaded.actualTps()==0,"manual steps must not count towards TPS");
+    const auto start=threaded.info().tick;
+    threaded.runAt(maxLiveTps);
+    std::this_thread::sleep_for(500ms);
+    const auto measured=threaded.actualTps();
+    threaded.runAt(0);
+    waitFor(threaded.step(1));
+    const auto advanced=threaded.info().tick-start-1;
+    std::cout<<"5000 TPS target, measured "<<measured<<" TPS, "<<advanced<<" automatic ticks in ~500 ms\n";
+    check(advanced>25 && measured>40,"high speed still limited to 40 TPS");
+    check(threaded.actualTps()==0,"high speed pause");
   }
   LiveSession boundary(path(L"boundary.litematic"),{15,64,0},0);
   boundary.set({15,64,0},"redstone_block");

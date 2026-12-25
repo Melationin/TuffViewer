@@ -1,5 +1,7 @@
 # Tuff Viewer
 
+本分支包含 [litematicWorld](litematicWorld/README.md) 和实时模拟预览。[从源码构建](docs/Build.md)后打开 `.litematic`，按 **F4** 进入模拟。下方发布版下载链接指向主分支的稳定版。
+
 Windows x64 上的 Minecraft 投影查看器。支持 `.litematic`、`.schem` 和 `.nbt`，可快速预览、路径追踪渲染和导出 PNG。
 
 **[下载最新版](https://github.com/Melationin/TuffViewer/releases/latest)** · 需要支持 Vulkan 1.3 的显卡和驱动。

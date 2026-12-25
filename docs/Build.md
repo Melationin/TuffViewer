@@ -12,7 +12,7 @@ cmake --build --preset gcc-release
 cmake --install build-gcc --component Viewer --prefix build-gcc/portable
 ```
 
-依赖已收在 third_party。包含 Dear ImGui 源文件、带哈希校验的 zlib-ng 2.3.3 源码压缩包、OIDN 2.5.1 头文件和 Windows CPU/CUDA 运行库。无需原开发目录、客户端 JAR 或联网即可构建。运行时请保留 shaders 和 fallback-4x4.zip，含 OIDN 的版本还需要 oidn 目录。源码 MIT 许可不覆盖第三方组件或 Minecraft 资源。
+渲染依赖已收在 third_party。包含 Dear ImGui 源文件、带哈希校验的 zlib-ng 2.3.3 源码压缩包、OIDN 2.5.1 头文件和 Windows CPU/CUDA 运行库。本分支默认启用模拟预览，首次配置需要 Git、网络和 zlib。加上 `-DTUFF_LIVE_PREVIEW=OFF` 可以离线构建纯查看器。运行时请保留 shaders 和 fallback-4x4.zip，含 OIDN 的版本还需要 oidn 目录。源码 MIT 许可不覆盖第三方组件或 Minecraft 资源。
 
 默认构建含 OIDN 的版本。若只需要光追且无需神经网络降噪，可使用独立构建目录和以下命令，无需 OIDN SDK 或运行库。
 
@@ -22,20 +22,24 @@ cmake --build build-no-oidn --target tuff_viewer TuffThumb TuffThumbnail --paral
 cmake --install build-no-oidn --component Viewer --prefix build-no-oidn/portable
 ```
 
-## 可选的 TUFF 模拟预览
+## TUFF 模拟预览
 
-准备含多区域 `loadLitematicWorld` 和增量接口 `trackBlockChanges`、`drainBlockChanges` 的 TUFF 源码、系统 zlib 和 Python 3。在 TUFF 中提前提取 26.1 配方可启用合成器和熔炉。未指定源码目录时只构建查看器原有功能。请将同一次构建的查看器和 TuffLive.dll 配套使用。
+本分支的 [litematicWorld](../litematicWorld/README.md) 在本仓库内维护，使用 [TuffMC 的共享模拟内核](https://github.com/Melationin/TuffMC/tree/a6d9a7266d13e08cdf296cfcaaf339477babd9ad)。CMake 自动检出该提交。已有该版本的本地源码时可指定 `-DTUFFMC_SOURCE_DIR=F:/source/TuffMC`。请使用同一次构建的查看器与 TuffLive.dll。
+
+以下命令使用 Python 3.10+ 运行测试。默认无需游戏资源，内置合成和烧炼配方需按下文单独启用。
 
 ```powershell
-$tuff = "F:/source/TuffMC"
-cmake --preset gcc-release -B build-live "-DTUFFMC_SOURCE_DIR=$tuff"
-cmake --build build-live --target tuff_viewer TuffThumb TuffThumbnail live_smoke litematicWorld --parallel 5
-python "$tuff/tests/projection_cli_smoke.py" --generate build-live/samples --exe build-live/tuff-engine/litematicWorld.exe
+cmake --preset gcc-release -B build-live -DLITEMATIC_WORLD_TESTS=ON
+cmake --build build-live --target tuff_viewer TuffThumb TuffThumbnail live_smoke litematicWorld projection_world_test projection_dispense_test --parallel 5
+ctest --test-dir build-live -R "^projection_" --output-on-failure
+python litematicWorld/tests/projection_cli_smoke.py --generate build-live/samples
 ./build-live/live_smoke.exe build-live/samples resources/fallback-4x4.zip
 cmake --install build-live --component Viewer --prefix build-live/portable
 ```
 
-无配方时在 Python 命令末尾加 `--no-recipes`。可在 `live_smoke` 的参数后追加世吞投影路径和输出 PNG 路径，验证多区域导入、GPU 渲染与 1,000 GT 运行。支持 2596 无车无铁砧墙版（800×81×800，386 区域，栅栏门启动）和 W1 V3.1（800×83×800，410 区域，音符盒启动）。测试不会改写输入文件。额外输出同名的 `.cart.png` 作为矿车与物品渲染检查。无车版在第 1,000 GT 校验 TNT 的三角形数量，再推进 3 GT 输出 `.tnt.png` 近景，验证更新和隐藏实体后的像素变化。
+若有从自己的 26.1 服务端提取的配方，在配置时加 `-DTUFF_RECIPE_DIR=F:/source/TuffMC/assets/recipe26_1`，测试构建目标中再加 `projection_recipes_test`。可用 `python scripts/extract_assets.py --server-jar <服务端文件> --only recipe` 在 TuffMC 源码目录下提取。配方编入 DLL，无需分发游戏文件。
+
+可在 `live_smoke` 的参数后追加世吞投影路径和输出 PNG 路径，验证多区域导入、GPU 渲染与 1,000 GT 运行。支持 2596 无车无铁砧墙版（800×81×800，386 区域，栅栏门启动）和 W1 V3.1（800×83×800，410 区域，音符盒启动）。测试不会改写输入文件。额外输出同名的 `.cart.png` 作为矿车与物品渲染检查。无车版在第 1,000 GT 校验 TNT 的三角形数量，再推进 3 GT 输出 `.tnt.png` 近景，验证更新和隐藏实体后的像素变化。
 
 ## 生成发布文件
 

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Embed built-in static recipes; no runtime files, World or tag service required.
+Usage: python3 tools/generate_projection_recipes.py --tags src/generated/item_tags.inc --recipes assets/recipe26_1 --output BUILD/projection_recipes_data.inc
+CMake dependencies: this script, assets/recipe26_1/*.json, src/generated/item_tags.inc.
+Unsupported crafting serializers are reported and recorded in the generated file.
+Unknown fields in supported recipes fail generation rather than silently losing semantics.
+"""
+import argparse
+import collections
+import hashlib
+import json
+from pathlib import Path
+import re
+
+def quote(s):
+    return json.dumps(s, ensure_ascii=True)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--tags", type=Path, required=True)
+    parser.add_argument("--recipes", type=Path, required=True)
+    args = parser.parse_args()
+    tag_path = args.tags
+    text = tag_path.read_text(encoding="utf-8")
+    members = {n: json.loads("[" + values + "]") for n, values in
+               re.findall(r"kItemTagMembers_(\d+)\[\] = \{([^}]*)\};", text)}
+    tags = {name: members[n] for name, n in
+            re.findall(r'\{"([^"]+)", kItemTagMembers_(\d+)\}', text)}
+    ingredients = [()]
+    index = {(): 0}
+    def ingredient(value):
+        if isinstance(value, list):
+            names = set()
+            for v in value:
+                names.update(ingredients[ingredient(v)])
+            names = tuple(sorted(names))
+        elif isinstance(value, str):
+            if value.startswith("#"):
+                if value[1:] not in tags:
+                    raise ValueError("Unknown tag: " + value)
+                names = tuple(sorted(tags[value[1:]]))
+            else:
+                names = (value,)
+        else:
+            raise ValueError("Unsupported ingredient: " + repr(value))
+        if not names:
+            raise ValueError("Empty ingredient")
+        if names not in index:
+            index[names] = len(ingredients)
+            ingredients.append(names)
+        return index[names]
+
+    recipes, counts, deferred = [], collections.Counter(), collections.Counter()
+    digest = hashlib.sha256(tag_path.read_bytes())
+    for path in sorted(args.recipes.glob("*.json")):
+        raw = path.read_bytes()
+        digest.update(path.name.encode() + b"\0" + raw)
+        d = json.loads(raw)
+        kind = d["type"].removeprefix("minecraft:")
+        if kind not in ("crafting_shaped", "crafting_shapeless", "smelting", "blasting", "smoking"):
+            deferred[kind] += 1
+            continue
+        allowed = {"type", "category", "group", "result"}
+        allowed |= ({"key", "pattern", "show_notification"} if kind == "crafting_shaped"
+                    else {"ingredients"} if kind == "crafting_shapeless"
+                    else {"ingredient", "experience", "cookingtime"})
+        if set(d) - allowed:
+            raise ValueError(f"{path.name}: unsupported fields {set(d)-allowed}")
+        result = d["result"]
+        if set(result) - {"id", "count", "components"}:
+            raise ValueError(f"{path.name}: unsupported result")
+        # All current static component-bearing outputs are suspicious stew.
+        components = result.get("components", {})
+        if set(components) - {"minecraft:suspicious_stew_effects"}:
+            raise ValueError(f"{path.name}: unsupported result components")
+        effects = components.get("minecraft:suspicious_stew_effects", [])
+        for effect in effects:
+            if set(effect) != {"id", "duration"}:
+                raise ValueError(f"{path.name}: unsupported effect")
+        width, height, slots = 0, 0, []
+        if kind == "crafting_shaped":
+            rows = d["pattern"]
+            if not rows or len(rows) > 3 or not 1 <= len(rows[0]) <= 3 or any(len(r) != len(rows[0]) for r in rows):
+                raise ValueError(f"{path.name}: invalid shape")
+            while rows and not rows[0].strip(): rows = rows[1:]
+            while rows and not rows[-1].strip(): rows = rows[:-1]
+            if not rows: raise ValueError(f"{path.name}: empty shape")
+            left = min(i for r in rows for i, c in enumerate(r) if c != " ")
+            right = max(i for r in rows for i, c in enumerate(r) if c != " ")
+            rows = [r[left:right+1] for r in rows]
+            width, height = len(rows[0]), len(rows)
+            slots = [0 if c == " " else ingredient(d["key"][c]) for r in rows for c in r]
+        elif kind == "crafting_shapeless":
+            slots = [ingredient(v) for v in d["ingredients"]]
+            if not 1 <= len(slots) <= 9: raise ValueError("Invalid ingredient count")
+        else:
+            slots = [ingredient(d["ingredient"])]
+        recipes.append((path.stem, kind, width, height, slots, result, effects, d.get("cookingtime", 200)))
+        counts[kind] += 1
+    out = ["// Generated by tools/generate_projection_recipes.py; do not edit.",
+           "// Inputs SHA256: " + digest.hexdigest(),
+           "// Deferred/non-applicable: " + json.dumps(dict(sorted(deferred.items())))]
+    out.append("static const std::vector<std::vector<std::string_view>> kIngredientNames{")
+    for names in ingredients:
+        out.append("  {" + ", ".join(map(quote, names)) + "},")
+    out.append("};")
+    out.append("static const std::vector<Recipe> kRecipes{")
+    kinds = {"crafting_shaped": "Shaped", "crafting_shapeless": "Shapeless",
+             "smelting": "Smelting", "blasting": "Blasting", "smoking": "Smoking"}
+    for name, kind, w, h, slots, result, effects, time in recipes:
+        effect_cpp = "{" + ",".join("{" + quote(e["id"]) + "," + str(e["duration"]) + "}" for e in effects) + "}"
+        out.append("  {" + ",".join([quote("minecraft:" + name), "Kind::"+kinds[kind],
+                   str(w), str(h), str(sum(x != 0 for x in slots)),
+                   "{" + ",".join(map(str, slots)) + "}", quote(result["id"]),
+                   str(result.get("count", 1)), str(time), effect_cpp]) + "},")
+    out.append("};")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("Projection recipes:", dict(sorted(counts.items())))
+    print("Deferred/non-applicable:", dict(sorted(deferred.items())))
+    print("Inputs SHA256:", digest.hexdigest())
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,459 @@
+#include "tuff/world/chunk/chunk_section.hpp"
+#include "tuff/simulation/fixed_grid_world.hpp"
+#include "tuff/simulation/litematic_world.hpp"
+#include "tuff/simulation/standard_blocks_pack.hpp"
+#include <cassert>
+#include <cmath>
+#include <type_traits>
+
+using namespace tuff;
+using Grid = ProjectionWorld<32, 32>;
+static_assert(std::is_same_v<Grid, FixedGridWorld<32, 32>>);
+
+namespace {
+void runtimeDimensions() {
+  static_assert(Grid::sizeX() == 32 && Grid::sizeZ() == 32);
+  litematicWorld w(67, 19, -3, 6, -48, 25);
+  assert(w.originX() == -48 && w.originZ() == 16);
+  assert(w.sizeX() == 80 && w.sizeZ() == 32 && w.height() == 384);
+  assert(w.minY() == -64 && w.maxY() == 320);
+  assert(w.chunks().chunkCount() == 10 && w.chunks().paletteBytes() == 0);
+  const auto empty = w.chunks().bytes();
+  assert(empty < 10000);
+  const Pos last{31, 319, 47};
+  const Pos first{-48, -64, 16};
+  assert(w.rawSetBlock(last, Blocks::STONE.defaultState()));
+  assert(w.rawSetBlock(first, Blocks::GOLD_BLOCK.defaultState()));
+  assert(w.chunks().section(239).bits() == 1);
+  assert(w.chunks().section(0).bits() == 1);
+  assert(w.chunks().bytes() == empty + w.chunks().paletteBytes());
+  assert(!w.rawSetBlock({32, 319, 47}, Blocks::AIR.defaultState()));
+  assert(!w.inBounds({31, 320, 47}) && !w.inBounds({31, 319, 48}));
+  assert(!w.inBounds({-48, -65, 16}) && !w.inBounds({-49, -64, 16}));
+  assert(w.getBlock(last).is(Blocks::STONE));
+  assert(w.getBlock(first).is(Blocks::GOLD_BLOCK));
+  assert(w.blockStateIdAt(last) == Blocks::STONE.defaultState().id());
+  assert(w.rawSetBlock(first, Blocks::AIR.defaultState()));
+  assert(w.rawSetBlock(last, Blocks::AIR.defaultState()));
+  assert(w.chunks().bytes() == empty && w.chunks().paletteBytes() == 0);
+
+  w.trackBlockChanges(true);
+  int seen = 0;
+  w.drainBlockChanges([&](Pos, auto) { ++seen; });
+  assert(!seen);
+  w.rawSetBlock(first, Blocks::STONE.defaultState());
+  w.rawSetBlock(first, airState());
+  w.rawSetBlock(last, Blocks::GOLD_BLOCK.defaultState());
+  w.rawSetBlock(last, Blocks::GOLD_BLOCK.defaultState());
+  w.drainBlockChanges([&](Pos p, auto id) {
+    assert((p == first || p == last) && id == w.blockStateIdAt(p));
+    seen += p == first ? 1 : 10;
+  });
+  assert(seen == 11);
+  w.rawSetBlock(last, Blocks::GOLD_BLOCK.defaultState());
+  w.drainBlockChanges([&](Pos, auto) { ++seen; });
+  assert(seen == 11);
+  w.trackBlockChanges(false);
+  w.rawSetBlock(last, airState());
+  w.drainBlockChanges([&](Pos, auto) { ++seen; });
+  assert(seen == 11);
+
+  // A selection crossing the negative chunk boundary loads four columns.
+  litematicWorld edges(2, 2, 0, 1, -1, -1);
+  assert(edges.chunks().chunkCount() == 4);
+  assert(edges.originX() == -16 && edges.originZ() == -16);
+  registerStandardBlocksPack(edges.behaviours());
+  edges.finalizeBehaviours();
+  edges.setBlock({-1, 15, -1}, Blocks::REDSTONE_LAMP.defaultState());
+  edges.setBlock({0, 15, -1}, Blocks::REDSTONE_BLOCK.defaultState());
+  assert(edges.getBlock({-1, 15, -1}).getView("lit") == "true");
+  edges.setBlock({-1, 15, 0}, Blocks::REDSTONE_LAMP.defaultState());
+  edges.setBlock({-1, 16, 0}, Blocks::REDSTONE_BLOCK.defaultState());
+  assert(edges.getBlock({-1, 15, 0}).getView("lit") == "true");
+
+  // The budget includes metadata and subsequent palette growth. An allocation
+  // failure must leave the original section readable.
+  litematicWorld limited(16, 16, 0, 1, 0, 0, 1000000, empty / 10);
+  try {
+    limited.rawSetBlock({0, 0, 0}, Blocks::STONE.defaultState());
+    assert(false);
+  } catch (const std::length_error &) {
+  }
+  assert(limited.getBlock({0, 0, 0}).isAir() && limited.chunks().paletteBytes() == 0);
+
+  // Same widths and direct fallback as the full world's BlockSection.
+  litematicWorld palette(16, 16, -64, 320);
+  for (int i = 0; i < 256; ++i) {
+    const auto state = BlockState::fromId(i + 1);
+    assert(palette.rawSetBlock({i & 15, -64, i >> 4}, state));
+    const auto bits = BlockStateStrategy::minBitsForPaletteSize(i + 2);
+    assert(palette.chunks().section(0).bits() == bits);
+  }
+  for (int i = 0; i < 256; ++i)
+    assert(palette.blockStateIdAt({i & 15, -64, i >> 4}) == unsigned(i + 1));
+  for (int i = 1; i < 256; ++i)
+    palette.rawSetBlock({i & 15, -64, i >> 4}, Blocks::AIR.defaultState());
+  palette.compactSections();
+  assert(palette.chunks().section(0).bits() == 1);
+  assert(palette.blockStateIdAt({0, -64, 0}) == 1);
+  for (std::size_t width : {std::size_t{0}, std::size_t(-1)}) {
+    try {
+      litematicWorld invalid(width, 1, 0, 1);
+      assert(false);
+    } catch (const std::invalid_argument &) {
+    }
+  }
+}
+void init(Grid &w) {
+  registerStandardBlocksPack(w.behaviours());
+  w.finalizeBehaviours();
+  w.random.setSeed(26);
+}
+void run(Grid &w, int ticks) {
+  for (int i = 0; i < ticks; ++i)
+    w.tick();
+}
+GridEntity *cart(Grid &w, Vec3 pos, GridCartKind type) {
+  auto *e = w.addGridEntity(GridEntity::makeMinecart(pos, type));
+  e->noGravity = true;
+  return e;
+}
+
+void sleepAndTransfer() {
+  Grid w(0, 32);
+  init(w);
+  const Pos h{4, 5, 4}, above{4, 6, 4}, below{4, 4, 4};
+  w.setBlock(h, Blocks::HOPPER.defaultState());
+  w.setBlock(above, Blocks::CHEST.defaultState());
+  w.setBlock(below, Blocks::CHEST.defaultState());
+  auto *hopper = w.containerAt(h);
+  run(w, 50);
+  assert(hopper->sleeping && hopper->transferAttempts == 1);
+  w.setContainerItem(above, 0, ItemStack(Items::DIAMOND, 1));
+  assert(!hopper->sleeping);
+  w.tick();
+  assert(hopper->inv.getItem(0).is(Items::DIAMOND) &&
+         hopper->transferCooldown == 8);
+  run(w, 7);
+  assert(w.containerAt(below)->inv.isEmpty());
+  w.tick();
+  assert(w.containerAt(below)->inv.getItem(0).is(Items::DIAMOND));
+  run(w, 8);
+  assert(hopper->sleeping);
+  w.setBlock(above, airState());
+  w.tick();
+  assert(hopper->sleeping);
+  auto *item = w.spawnItemEntity({5.5, 6.2, 4.5}, ItemStack(Items::COAL));
+  item->noGravity = true;
+  item->setPos(4.5, 6.2, 4.5);
+  w.synchronizeEntityAfterMove(*item, {});
+  assert(!hopper->sleeping);
+  w.tick();
+  assert(hopper->inv.getItem(0).is(Items::COAL));
+  run(w, 16);
+  assert(hopper->sleeping);
+  auto prev = w.containerSharedAt(h);
+  w.setBlock(h, airState());
+  assert(prev->removed && prev->watched.empty());
+  w.setBlock(h, Blocks::HOPPER.defaultState());
+  w.tick();
+  assert(w.containerAt(h)->sleeping);
+  w.setBlock({3, 5, 4}, Blocks::REDSTONE_BLOCK.defaultState());
+  w.setContainerItem(h, 0, ItemStack(Items::IRON_INGOT));
+  w.tick();
+  assert(!w.containerAt(h)->inv.isEmpty());
+  w.setBlock({3, 5, 4}, airState());
+  w.tick();
+  assert(w.containerAt(h)->inv.isEmpty());
+}
+
+void cooldownOrder() {
+  // Side entry prevents the receiving hopper from pulling from the sender.
+  for (bool sourceFirst : {false, true}) {
+    Grid w(0, 32);
+    init(w);
+    const Pos source{4, 5, 4}, dest{5, 5, 4}, out{5, 4, 4};
+    w.setBlock(out, Blocks::CHEST.defaultState());
+    if (!sourceFirst)
+      w.setBlock(dest, Blocks::HOPPER.defaultState());
+    w.setBlock(source, Blocks::HOPPER.defaultState().with("facing", "east"));
+    if (sourceFirst)
+      w.setBlock(dest, Blocks::HOPPER.defaultState());
+    run(w, 12);
+    auto *receiver = w.containerAt(dest);
+    assert(receiver->sleeping);
+    w.setContainerItem(source, 0, ItemStack(Items::IRON_INGOT));
+    w.tick();
+    // If receiver ran first, it was assigned 7. Otherwise it received 8
+    // and decremented to 7 in its own slot during the same tick.
+    assert(receiver->transferCooldown == 7 && !receiver->sleeping);
+    assert(receiver->inv.getItem(0).count == 1);
+    run(w, 6);
+    assert(w.containerAt(out)->inv.isEmpty());
+    w.tick();
+    assert(w.containerAt(out)->inv.getItem(0).count == 1);
+  }
+}
+
+void overlappingCarts() {
+  Grid w(0, 32);
+  init(w);
+  const Pos p{6, 7, 6};
+  w.setBlock(p, Blocks::HOPPER.defaultState());
+  auto *h = w.containerAt(p);
+  auto *a = cart(w, {6.5, 8, 6.5}, GridCartKind::Chest);
+  auto *b = cart(w, {6.5, 8, 6.5}, GridCartKind::Chest);
+  run(w, 5);
+  assert(!h->sleeping && h->transferAttempts == 5);
+  a->discard();
+  w.tick();
+  assert(h->sleeping);
+  b->cargo->setItem(0, ItemStack(Items::COAL));
+  w.tick();
+  assert(h->inv.getItem(0).is(Items::COAL));
+}
+
+void watchedDoubleChest() {
+  Grid w(0, 32);
+  init(w);
+  const Pos p{5, 5, 5}, above{5, 6, 5};
+  const auto left =
+      Blocks::CHEST.defaultState().with("type", "left").with("facing", "north");
+  const Pos other = sim::chestConnectedPos(above, left);
+  w.rawSetBlock(above, left);
+  w.rawSetBlock(other, left.with("type", "right"));
+  w.ensureContainer(above, sim::ContainerKind::Chest);
+  w.ensureContainer(other, sim::ContainerKind::Chest);
+  w.setBlock(p, Blocks::HOPPER.defaultState());
+  w.tick();
+  auto *h = w.containerAt(p);
+  assert(h->sleeping);
+  w.setContainerItem(other, 0, ItemStack(Items::DIAMOND));
+  assert(!h->sleeping);
+  w.tick();
+  assert(h->inv.getItem(0).is(Items::DIAMOND));
+}
+
+void cartTransfers() {
+  Grid w(0, 32);
+  init(w);
+  const Pos h{15, 5, 4};
+  w.setBlock(h, Blocks::HOPPER.defaultState());
+  auto *hopper = w.containerAt(h);
+  auto *in = cart(w, {16.6, 6, 4.5}, GridCartKind::Chest);
+  auto *out = cart(w, {15.5, 4, 4.5}, GridCartKind::Chest);
+  assert(in->cargo->size() == 27);
+  w.tick();
+  assert(hopper->sleeping);
+  in->setPos({15.5, 6, 4.5});
+  w.synchronizeEntityAfterMove(*in, {});
+  assert(!hopper->sleeping);
+  run(w, 20);
+  assert(hopper->sleeping && hopper->transferAttempts == 2);
+  in->cargo->setItem(0, ItemStack(Items::GOLD_NUGGET, 2));
+  w.tick();
+  assert(in->cargo->getItem(0).count == 1 && hopper->inv.getItem(0).count == 1);
+  run(w, 8);
+  assert(out->cargo->getItem(0).count == 1 && in->cargo->isEmpty());
+  auto *collector = cart(w, {8.5, 4, 8.5}, GridCartKind::Hopper);
+  assert(collector->cargo->size() == 5);
+  w.rawSetBlock({8, 5, 8}, Blocks::BLUE_ICE.defaultState());
+  w.spawnItemEntity({8.5, 5.97, 8.5}, ItemStack(Items::DIAMOND, 3));
+  w.tick();
+  assert(collector->cargo->getItem(0).count == 3);
+  w.setBlock({8, 5, 8}, Blocks::CHEST.defaultState());
+  w.setContainerItem({8, 5, 8}, 0, ItemStack(Items::DIAMOND, 3));
+  w.tick();
+  assert(collector->cargo->getItem(0).count == 4);
+  w.rawSetBlock({8, 4, 8},
+                Blocks::ACTIVATOR_RAIL.defaultState().with("powered", "true"));
+  w.tick();
+  assert(!collector->hopperEnabled && collector->cargo->getItem(0).count == 4);
+  w.rawSetBlock({8, 4, 8}, Blocks::ACTIVATOR_RAIL.defaultState());
+  w.tick();
+  assert(collector->hopperEnabled && collector->cargo->getItem(0).count == 5);
+}
+
+void rideTree() {
+  Grid w(0, 32), other(0, 32);
+  init(w);
+  init(other);
+  auto *child = cart(w, {3, 9, 3}, GridCartKind::Chest);
+  auto *seat = cart(w, {4, 9, 3}, GridCartKind::Rideable);
+  auto *root = cart(w, {17, 9, 3}, GridCartKind::Rideable);
+  assert(!seat->startRiding(*cart(other, {4, 4, 4}, GridCartKind::Rideable),
+                            true));
+  assert(child->startRiding(*seat));
+  assert(seat->startRiding(*root));
+  assert(!root->startRiding(*child, true));
+  assert(&child->getRootVehicle() == root &&
+         root->hasIndirectPassenger(*child));
+  w.tick();
+  assert(root->tickCount == 1 && child->tickCount == 1 && seat->tickCount == 1);
+  assert(child->position.x == 17 && child->position.y == 9.375);
+  assert(w.entitiesIn({2, 8, 2, 5, 10, 4}).empty());
+  child->stopRiding();
+  assert(child->boardingCooldown == 60 && !child->startRiding(*seat));
+  assert(child->startRiding(*seat, true));
+  seat->discard();
+  assert(!root->isVehicle() && !child->isPassenger());
+  w.tick();
+  assert(w.gridEntityCount() == 2);
+  assert(child->startRiding(*root, true));
+  w.rawSetBlock({17, 9, 3},
+                Blocks::ACTIVATOR_RAIL.defaultState().with("powered", "true"));
+  w.tick();
+  assert(!child->isPassenger() && !root->isVehicle());
+}
+
+void specialCarts() {
+  Grid w(0, 32);
+  init(w);
+  auto *engine = cart(w, {5.5, 4, 4.5}, GridCartKind::Furnace);
+  w.rawSetBlock({5, 4, 4},
+                Blocks::RAIL.defaultState().with("shape", "east_west"));
+  assert(!engine->addFuel({4, 4, 4}, Items::IRON_INGOT));
+  assert(engine->addFuel({4, 4, 4}, Items::COAL));
+  w.tick();
+  assert(engine->fuel == 3599 && engine->deltaMovement.x > 0);
+  w.rawSetBlock({22, 3, 20}, Blocks::STONE.defaultState());
+  w.rawSetBlock({22, 4, 20},
+                Blocks::ACTIVATOR_RAIL.defaultState().with("powered", "true"));
+  auto *tnt = cart(w, {22.5, 4, 20.5}, GridCartKind::Tnt);
+  w.tick();
+  assert(tnt->fuse == 79);
+  tnt->fuse = 0;
+  w.tick();
+  assert(w.gridEntityCount() == 1);
+  assert(w.getBlock({22, 4, 20}).is(Blocks::ACTIVATOR_RAIL));
+  assert(w.getBlock({22, 3, 20}).is(Blocks::STONE));
+}
+
+void targetPulse() {
+  Grid w(0, 32);
+  init(w);
+  const Pos target{8, 8, 8};
+  w.setBlock(target, Blocks::TARGET.defaultState());
+  w.addGridEntity(GridEntity::makeProjectile(
+      {7, 8.5, 8.5}, ItemStack(Items::ARROW), {2, 0, 0}));
+  w.tick();
+  assert(w.getBlock(target).getView("power") == "15");
+  run(w, 19);
+  assert(w.getBlock(target).getView("power") == "15");
+  w.tick();
+  assert(w.getBlock(target).getView("power") == "0");
+}
+
+void hostCarts() {
+  Grid w(0, 32);
+  init(w);
+  int commands = 0, spawns = 0;
+  w.cartCommand = [&](GridEntity &) { return ++commands; };
+  w.cartSpawner = [&](GridEntity &) { ++spawns; };
+  w.rawSetBlock({4, 4, 4},
+                Blocks::ACTIVATOR_RAIL.defaultState().with("powered", "true"));
+  auto *command = cart(w, {4.5, 4, 4.5}, GridCartKind::CommandBlock);
+  cart(w, {9, 4, 4}, GridCartKind::Spawner);
+  run(w, 9);
+  assert(command->commandResult == 2 && commands == 2 && spawns == 9);
+}
+
+void dispensedCargo() {
+  Grid w(0, 32);
+  init(w);
+  w.rawSetBlock({6, 4, 5}, Blocks::STONE.defaultState());
+  w.setBlock({6, 5, 5}, Blocks::RAIL.defaultState());
+  w.setBlock({5, 5, 5},
+             Blocks::DISPENSER.defaultState().with("facing", "east"));
+  w.setContainerItem({5, 5, 5}, 0, ItemStack(Items::CHEST_MINECART));
+  w.setBlock({4, 5, 5}, Blocks::REDSTONE_BLOCK.defaultState());
+  run(w, 4);
+  assert(w.gridEntityCount() == 1);
+  auto *chest = w.gridEntities().front().get();
+  assert(chest->cartKind == GridCartKind::Chest && chest->cargo);
+  w.setBlock({7, 5, 5}, Blocks::DROPPER.defaultState().with("facing", "west"));
+  w.setContainerItem({7, 5, 5}, 0, ItemStack(Items::IRON_INGOT));
+  w.setBlock({8, 5, 5}, Blocks::REDSTONE_BLOCK.defaultState());
+  run(w, 4);
+  assert(chest->cargo->getItem(0).is(Items::IRON_INGOT));
+  assert(w.detectorCartSignal({6, 5, 5}) == 1);
+}
+
+#ifdef TUFF_PROJECTION_RECIPES
+void builtinRecipes() {
+  Grid w(0, 32);
+  init(w);
+  Pos crafter{3, 5, 3}, output{4, 5, 3}, furnace{10, 5, 3};
+  w.setBlock(crafter,
+             Blocks::CRAFTER.defaultState().with("orientation", "east_up"));
+  w.setBlock(output, Blocks::CHEST.defaultState());
+  for (int i = 0; i < 9; ++i)
+    w.setContainerItem(crafter, i, ItemStack(Items::GOLD_NUGGET));
+  w.setBlock({2, 5, 3}, Blocks::REDSTONE_BLOCK.defaultState());
+  run(w, 4);
+  assert(w.containerAt(output)->inv.getItem(0).is(Items::GOLD_INGOT));
+  w.setBlock(furnace, Blocks::BLAST_FURNACE.defaultState());
+  w.setContainerItem(furnace, 0, ItemStack(Items::RAW_IRON));
+  w.setContainerItem(furnace, 1, ItemStack(Items::COAL));
+  run(w, 100);
+  assert(w.containerAt(furnace)->inv.getItem(2).is(Items::IRON_INGOT));
+}
+#endif
+} // namespace
+
+static void testLitematicPaletteParity() {
+  // Compare the same negative column and uppermost section across growth,
+  // direct storage, shrink and collapse. Spread writes across all three axes.
+  litematicWorld grid(16, 16, 304, 320, -32, -16);
+  // Exercise BlockSection's palette directly. Its server-side set() also
+  // updates tick and collision counts outside the standalone kernel.
+  BlockSection full;
+  const auto &projected = grid.chunks().section(23);
+  auto pos = [](int cell) {
+    return Pos{-32 + (cell & 15), 304 + (cell >> 8), -16 + ((cell >> 4) & 15)};
+  };
+  auto check = [&] {
+    assert(projected.bits() == full.bits());
+    assert(projected.heapBytes() == full.blocks.heapBytes());
+    for (int i = 0; i < 4096; ++i)
+      assert(grid.blockStateIdAt(pos(i)) == full.get(i));
+  };
+  check();
+  for (int i = 0; i < 300; ++i) {
+    const int cell = (i * 1511) & 4095;
+    const auto state = BlockState::fromId(i + 1);
+    full.blocks.set(cell, state.id(), true);
+    grid.rawSetBlock(pos(cell), state);
+    if (i == 0 || i == 1 || i == 3 || i == 15 || i == 255)
+      check();
+  }
+  check();
+  for (int remaining : {80, 8, 2, 1, 0}) {
+    for (int i = remaining; i < 300; ++i) {
+      const int cell = (i * 1511) & 4095;
+      full.blocks.set(cell, airState().id(), true);
+      grid.rawSetBlock(pos(cell), airState());
+    }
+    full.compact();
+    grid.compactSections();
+    check();
+  }
+}
+
+int main() {
+  testLitematicPaletteParity();
+  runtimeDimensions();
+  sleepAndTransfer();
+  cooldownOrder();
+  overlappingCarts();
+  watchedDoubleChest();
+  cartTransfers();
+  rideTree();
+  specialCarts();
+  dispensedCargo();
+  targetPulse();
+  hostCarts();
+#ifdef TUFF_PROJECTION_RECIPES
+  builtinRecipes();
+#endif
+}

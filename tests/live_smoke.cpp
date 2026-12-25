@@ -39,14 +39,28 @@ int wmain(int argc,wchar_t** argv) try {
     return std::vector<uint8_t>(pixels,pixels+640*400*4);
   };
   auto a=draw();
+  Quality withoutEntities;
+  withoutEntities.entities=false;
+  auto* hidden=frame->draw(cam,640,400,false,withoutEntities,false);
+  check(!std::equal(a.begin(),a.end(),hidden),"minecart visible without a label");
   sim.set({-2,64,-1},"redstone_block");
   sim.step(6);
   sim.refresh(src,frame);
   check(draw()!=a,"GPU after placing a power source");
   liveInspect(sim.get(),dispenser,label,sizeof label);
   check(std::string(label).find("stone × 2")!=std::string::npos,label);
-  Marker markers[8];
-  check(liveMarkers(sim.get(),markers,8)==2,"new item entity");
+  LiveEntity markers[8];
+  check(liveEntities(sim.get(),markers,8)==2,"new item entity");
+  check(std::any_of(markers,markers+2,[](const auto& e){
+    return std::string_view(e.type)=="item" && std::string_view(e.resource).ends_with("stone");
+  }),"dropped item model id");
+  check(frame->stats.entityTriangles>0,"cart and item instances");
+  if(argc==5) {
+    auto file=std::filesystem::path(argv[4]).replace_extension(L"cart.png");
+    auto* snapshot=frame->draw(cam,960,600,false,Quality{},false);
+    tuff::vkc::StreamingImageWriter png;
+    check(png.begin(file,960,600) && png.writeBandRgba(snapshot,600) && png.finish(),"cart screenshot");
+  }
   sim.set({-2,64,-1},"air");
   sim.refresh(src,frame);
   check(!liveAt(sim.get(),{-2,64,-1}),"break");
@@ -60,7 +74,23 @@ int wmain(int argc,wchar_t** argv) try {
   sim.set({1,64,0},"lever[face=floor,facing=north]");
   sim.refresh(src,frame);
   a=draw();
-  sim.set({1,64,0},nullptr);
+  Camera player;
+  player.pose.x=3.5;player.pose.y=64.5;player.pose.z=.5;
+  player.pose.yaw=Camera::pi;player.pose.pitch=0;
+  auto focus=Sight(player,911,637).aim(sim.get());
+  check(focus && focus->block==Cell{1,64,0} && focus->adjacent==Cell{2,64,0},"viewport center");
+  auto use=targetBlock(sim.get(),*focus,1,false);
+  check(use.action==BlockAction::Use && use.pos==focus->block,"right click lever");
+  check(targetBlock(sim.get(),*focus,0,false).action==BlockAction::Break,"left break");
+  check(targetBlock(sim.get(),*focus,2,false).action==BlockAction::Pick,"middle pick");
+  auto place=targetBlock(sim.get(),*focus,1,true);
+  check(place.action==BlockAction::Place && place.pos==focus->adjacent,"sneak placement");
+  sim.set(place.pos,"stone");
+  auto stone=Sight(player,911,637).aim(sim.get());
+  check(stone && stone->block==place.pos && targetBlock(sim.get(),*stone,1,false).action==BlockAction::Place,
+        "right click plain block");
+  sim.set(targetBlock(sim.get(),*stone,0,false).pos,"air");
+  sim.set(use.pos,nullptr);
   check(sim.refresh(src,frame) && draw()!=a,"switch and update GPU");
   check(std::string(liveState(sim.get(),liveAt(sim.get(),{0,64,0}))).find("lit=true")!=std::string::npos,"lamp lit");
   sim.set({1,64,0},nullptr);sim.step(4);
@@ -69,7 +99,7 @@ int wmain(int argc,wchar_t** argv) try {
   check(!liveSet(sim.get(),{16,64,0},"stone",&err),"chunk boundary");
   check(!liveSet(sim.get(),{0,63,0},"unknown_block",&err),"invalid edit");
   LiveSession reversed(path(L"negative.litematic"),origin,2);
-  check(liveMarkers(reversed.get(),markers,8)==1 && markers[0].x==-1.5 && markers[0].y==64.35,"cart translation");
+  check(liveEntities(reversed.get(),markers,8)==1 && markers[0].x==-1.5 && markers[0].y==64.1,"cart translation");
   LiveSession legacy(path(L"mismatch.litematic"),origin,0,&notice);
   check(notice.find("20060210")!=std::string::npos && notice.find("4786")!=std::string::npos,"version warning");
   legacy.set({-2,64,-1},"redstone_block");
@@ -79,9 +109,9 @@ int wmain(int argc,wchar_t** argv) try {
   LiveSession multi(path(L"multi_mismatch.litematic"),origin,0,&notice);
   check(multi.info().regions==2 && multi.info().size==Cell{26,6,8} &&
         multi.info().entities==2 && notice.find("20060210")!=std::string::npos,"merged placement");
-  check(liveMarkers(multi.get(),markers,8)==2,"merged carts");
+  check(liveEntities(multi.get(),markers,8)==2,"merged carts");
   check(std::any_of(markers,markers+2,[](const auto& m) {
-    return m.x==-1.5 && m.y==66.35;
+    return m.x==-1.5 && m.y==66.1;
   }),"reversed region cart offset");
   multi.step(2);
   for(Cell p:{Cell{-1,66,-1},Cell{17,64,-1}}) {
@@ -92,6 +122,37 @@ int wmain(int argc,wchar_t** argv) try {
   boundary.set({15,64,0},"redstone_block");
   check(std::string(liveState(boundary.get(),liveAt(boundary.get(),{16,64,0}))).find("lit=true")!=std::string::npos,
         "cross-region power");
+  {
+    std::unique_ptr<Projection> test;
+    boundary.set({9,201,0},"redstone_block");
+    boundary.set({10,201,0},"tnt");
+    check(boundary.info().entities==1 && boundary.refresh(src,test),"primed TNT");
+    auto* original=test.get();
+    Camera close;
+    close.pose={10.5,201.5,-6.0,Camera::pi/2,0};
+    auto render=[&](bool visible) {
+      Quality q; q.entities=visible; q.adaptiveDdaBatch=false;
+      const auto* px=test->draw(close,640,400,false,q,false);
+      return std::vector<uint8_t>(px,px+640*400*4);
+    };
+    auto before=render(true);
+    check(before!=render(false),"visible primed TNT");
+    boundary.step(6);
+    check(boundary.refresh(src,test) && test.get()==original,"entity-only motion keeps GPU");
+    check(render(true)!=before && !test->stats.reusedEntities,"moving TNT invalidates cache");
+    boundary.step(80);
+    check(boundary.refresh(src,test) && boundary.entities().empty(),"expired TNT removed");
+    const auto gone=render(true);
+    check(test->stats.entityTriangles==0 && gone==render(false),"no stale entity geometry");
+    boundary.set({10,201,0},"sand");
+    boundary.step(4);
+    check(boundary.refresh(src,test) && boundary.entities().size()==1,"falling sand");
+    auto& sand=boundary.entities().front();
+    check(std::string_view(sand.type)=="falling_block" &&
+          std::string_view(sand.resource).ends_with("sand"),"falling block type");
+    auto falling=render(true);
+    check(falling!=render(false),"falling block pixels");
+  }
   LiveSession pending(path(L"scheduled.litematic"),origin,0);
   pending.step(2);
   liveInspect(pending.get(),dispenser,label,sizeof label);
@@ -118,15 +179,24 @@ int wmain(int argc,wchar_t** argv) try {
     std::cout<<"W1 regions="<<stats.regions<<" chunks="<<stats.chunks<<" blocks="<<scene->info.nonAirBlocks
              <<" entities="<<stats.entities<<std::endl;
     const Cell trigger=noWall?Cell{4,87,793}:Cell{2,101,3};
-    eater.set(trigger,nullptr);
+    if(noWall) {
+      Camera station;
+      station.pose.x=5.5; station.pose.y=87.5; station.pose.z=793.5;
+      station.pose.yaw=Camera::pi; station.pose.pitch=0;
+      auto gate=Sight(station,1365,910).aim(eater.get());
+      check(gate && gate->block==trigger,"station gate under crosshair");
+      auto click=targetBlock(eater.get(),*gate,1,false);
+      check(click.action==BlockAction::Use,"station gate right-click");
+      eater.set(click.pos,nullptr);
+    } else eater.set(trigger,nullptr);
     check(std::string(liveState(eater.get(),liveAt(eater.get(),trigger))).find(
         noWall?"open=true":"note=1")!=std::string::npos,"station input");
     int peakTnt=0;
     for(int step=1;step<=100;++step) {
       eater.step(10);
       const auto st=eater.info();
-      std::vector<Marker> all(st.entities);
-      int n=liveMarkers(eater.get(),all.data(),st.entities);
+      std::vector<LiveEntity> all(st.entities);
+      int n=liveEntities(eater.get(),all.data(),st.entities);
       auto count=[&](std::string_view name){
         return std::count_if(all.begin(),all.begin()+n,[&](auto& m){return m.label==name;});
       };
@@ -147,6 +217,29 @@ int wmain(int argc,wchar_t** argv) try {
     check(peakTnt>0,"no TNT fired");
     check(eater.refresh(src,scene),"W1 changed after startup");
     check(scene->draw(view,1600,900,false,Quality{},false)!=nullptr,"W1 updated render");
+    if(noWall) {
+      check(scene->entityCount==931 && scene->stats.entityTriangles==931*12,"all TNT cube faces submitted");
+      // Three ticks later the top row is between flashes. Use the same GPU
+      // scene for the new transforms and the updated piston positions.
+      auto* resident=scene.get();
+      eater.step(3);
+      check(eater.refresh(src,scene) && scene.get()==resident,"reuse W1 meshes");
+      const auto& bodies=eater.entities();
+      auto target=std::min_element(bodies.begin(),bodies.end(),[](const auto& a,const auto& b){
+        return std::abs(a.x-400)+std::abs(a.fuse-57)<std::abs(b.x-400)+std::abs(b.fuse-57);
+      });
+      std::cout<<"TNT camera target "<<target->x<<" "<<target->y<<" "<<target->z
+               <<" fuse="<<target->fuse<<" triangles="<<scene->stats.entityTriangles<<std::endl;
+      Camera close;
+      close.pose={target->x-6,target->y+3,target->z-10,1.03f,-.20f};
+      const auto* px=scene->draw(close,1280,720,false,Quality{},false);
+      std::vector<uint8_t> visible(px,px+1280*720*4);
+      tuff::vkc::StreamingImageWriter png;
+      auto file=std::filesystem::path(argv[4]).replace_extension(L"tnt.png");
+      check(png.begin(file,1280,720) && png.writeBandRgba(px,720) && png.finish(),"TNT screenshot");
+      const auto* off=scene->draw(close,1280,720,false,withoutEntities,false);
+      check(!std::equal(visible.begin(),visible.end(),off),"W1 entity pixels");
+    }
   }
   return 0;
 } catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}

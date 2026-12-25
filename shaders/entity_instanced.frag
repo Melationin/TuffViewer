@@ -96,6 +96,7 @@ void main() {
 
     vec4 tint = unpackUnorm4x8(vTintRgba);
     vec3 albedo = texel.rgb * tint.rgb;
+    if ((vFlags & 16u) != 0u) albedo = mix(albedo, vec3(1.0), 0.8); // primed TNT flash
 
     // Flip normal on back-facing double-sided triangles so thin parts shade smoothly
     vec3 n = normalize(vNormal);

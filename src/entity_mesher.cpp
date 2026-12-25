@@ -1079,7 +1079,7 @@ glm::mat4 itemFrameFacingMatrix(int32_t facing) {
 struct alignas(16) PendingInstance {
   EntityInstanceGpu gpu{};
   uint32_t templateId = 0;
-  uint32_t pad[3]{};
+  uint32_t source = 0;
 };
 
 // ============================================================================
@@ -1545,7 +1545,8 @@ EntityRenderScene buildEntityRenderScene(
     const AssetPack& assets,
     double originX,
     double originY,
-    double originZ, LoadProgress progress) {
+    double originZ, LoadProgress progress, std::vector<uint32_t>* instanceSources) {
+  if (instanceSources) instanceSources->clear();
   progress.set(LoadProgress::Entities);
   const auto t0 = std::chrono::steady_clock::now();
   EntityRenderScene scene{};
@@ -1553,7 +1554,7 @@ EntityRenderScene buildEntityRenderScene(
   scene.originY = originY;
   scene.originZ = originZ;
   scene.parsedEntityCount = static_cast<uint32_t>(entities.size());
-  const bool anySignStates = hasAnyInternedSignState(baker);
+  const bool anySignStates = !instanceSources && hasAnyInternedSignState(baker);
   if (entities.empty() && signs.empty() && !anySignStates) {
     return scene;
   }
@@ -1563,10 +1564,12 @@ EntityRenderScene buildEntityRenderScene(
   std::vector<PendingInstance> pending;
   pending.reserve(entities.size() * 2u);
 
+  uint32_t source = 0;
   auto emitEntityInst = [&](uint32_t tplId, const glm::mat4& modelMat, const TexSlice& tex,
                             uint32_t tint = 0xFFFFFFFFu, uint32_t flags = 0u) {
     PendingInstance pi{};
     pi.templateId = tplId;
+    pi.source = source;
     std::memcpy(pi.gpu.model, &modelMat[0][0], sizeof(pi.gpu.model));
     std::memcpy(pi.gpu.uvRect, tex.uvRect, sizeof(pi.gpu.uvRect));
     pi.gpu.texLayer = tex.layer;
@@ -1580,6 +1583,7 @@ EntityRenderScene buildEntityRenderScene(
                            uint32_t tint = 0xFFFFFFFFu, uint32_t flags = 0u) {
     PendingInstance pi{};
     pi.templateId = tplId;
+    pi.source = source;
     std::memcpy(pi.gpu.model, &modelMat[0][0], sizeof(pi.gpu.model));
     pi.gpu.uvRect[0] = 0.0f;
     pi.gpu.uvRect[1] = 0.0f;
@@ -1674,6 +1678,7 @@ EntityRenderScene buildEntityRenderScene(
 
   size_t processed = 0;
   for (const auto& e : entities) {
+    if (instanceSources) source = uint32_t(&e-entities.data());
     if (progress.percent && (processed++ % 64 == 0))
       progress.fraction(LoadProgress::Entities, LoadProgress::Signs, double(processed-1)/entities.size());
     const std::string shortId = stripNamespace(e.id);
@@ -2652,6 +2657,7 @@ EntityRenderScene buildEntityRenderScene(
     const bool sign = (pending[i].gpu.flags & 8u) != 0u;
     while (i < pending.size() && pending[i].templateId == tid && ((pending[i].gpu.flags & 8u) != 0u) == sign) {
       scene.instances.push_back(pending[i].gpu);
+      if (instanceSources) instanceSources->push_back(pending[i].source);
       ++i;
     }
     const uint32_t count = static_cast<uint32_t>(scene.instances.size()) - first;

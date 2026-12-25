@@ -320,6 +320,7 @@ struct HeadlessCtx {
   uint32_t rasterSamples = 1;
   std::vector<uint8_t> straightRgba;
   bool hasMultiDrawIndirect = false;
+  bool liveInstances = false;
   uint32_t maxDraws = 1;
 
   #include "rt_acceleration.inl"
@@ -1892,6 +1893,59 @@ bool GpuRaymarch::prepareRayTracing(std::string& error,bool hardware) {
   return true;
 }
 
+bool GpuRaymarch::replaceInstances(const std::vector<EntityInstanceGpu>& instances,
+                                    std::vector<EntityDrawBatch> batches, std::string& error) {
+  if (!impl_ || !impl_->entityDrawSet || impl_->pathCapacity) {
+    error = "Live entity pipeline is not initialized";
+    return false;
+  }
+  auto& ctx = *impl_;
+  for (const auto& batch : batches) {
+    if (batch.templateId >= ctx.details.templates.size() ||
+        uint64_t(batch.firstInstance)+batch.instanceCount > instances.size()) {
+      error = "Invalid live entity batch";
+      return false;
+    }
+  }
+  // draw() waits on its fence before returning. A mapped buffer keeps the
+  // common, movement-only update free of transfer submissions and allocations.
+  const VkDeviceSize bytes = instances.size()*sizeof(EntityInstanceGpu);
+  auto& buf = ctx.entityInstanceBuffer;
+  if (bytes && (!buf.info.pMappedData || buf.size < bytes || !ctx.liveInstances)) {
+    AllocatedBuffer next{};
+    const VkDeviceSize capacity = std::bit_ceil(std::max<VkDeviceSize>(bytes,4096));
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.physicalDevice, &props);
+    const auto limit = VkDeviceSize(props.limits.maxStorageBufferRange);
+    if (bytes>limit) {error="Live entity instances exceed device storage range";return false;}
+    if (!ctx.createBuffer(std::min(capacity,limit), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                          VMA_ALLOCATION_CREATE_MAPPED_BIT, next, error)) return false;
+    VkDescriptorBufferInfo info{next.buffer,0,next.size};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet=ctx.entityDrawSet;
+    write.dstBinding=1;
+    write.descriptorCount=1;
+    write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo=&info;
+    vkUpdateDescriptorSets(ctx.device,1,&write,0,nullptr);
+    vmaDestroyBuffer(ctx.allocator,buf.buffer,buf.allocation);
+    buf=next;
+    ctx.liveInstances=true;
+  }
+  if (bytes) {
+    std::memcpy(buf.info.pMappedData,instances.data(),size_t(bytes));
+    if (vmaFlushAllocation(ctx.allocator,buf.allocation,0,bytes)!=VK_SUCCESS) {
+      error="Failed to flush live entity transforms";return false;
+    }
+  }
+  ctx.details.batches=std::move(batches);
+  ctx.details.entityBatchCount=uint32_t(ctx.details.batches.size());
+  ctx.splitEntityBatches(ctx.details);
+  ctx.historyValid=ctx.entityCacheValid=false;
+  return true;
+}
+
 bool GpuRaymarch::replaceVoxels(const RaymarchWorldData& world, std::string& error) {
   if (!impl_ || impl_->pathCapacity || impl_->hasBrickLights || !world.brickLights.empty()) {
     error = "Live preview requires an unlit DDA scene";
@@ -1926,7 +1980,7 @@ bool GpuRaymarch::replaceVoxels(const RaymarchWorldData& world, std::string& err
   release();
   ctx.grid = {world.minSecX,world.minSecY,world.minSecZ,
               world.dimSecX,world.dimSecY,world.dimSecZ,1024u};
-  ctx.historyValid=false;
+  ctx.historyValid=ctx.entityCacheValid=false;
   return true;
 }
 
@@ -2551,7 +2605,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
           const VkDeviceSize vOff = 0;
           vkCmdBindVertexBuffers(ctx.cmd, 0, 1, &ctx.entityVertexBuffer.buffer, &vOff);
           vkCmdBindIndexBuffer(ctx.cmd, ctx.entityIndexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-          if (ctx.hasMultiDrawIndirect) {
+          if (ctx.hasMultiDrawIndirect && !ctx.liveInstances) {
             vkCmdDrawIndexedIndirect(ctx.cmd,ctx.entityIndirectBuffer.buffer,
                                      VkDeviceSize(first)*sizeof(VkDrawIndexedIndirectCommand),
                                      last-first,sizeof(VkDrawIndexedIndirectCommand));

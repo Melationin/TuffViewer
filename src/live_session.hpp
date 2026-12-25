@@ -1,5 +1,6 @@
 #pragma once
 #include "live_api.hpp"
+#include "live_models.hpp"
 #include "viewer_scene.hpp"
 #include "schematic_loader.hpp"
 #include <optional>
@@ -49,6 +50,7 @@ struct Sight {
     sy=float(halfH-focal*dot(up)/depth);
     return true;
   }
+  std::optional<LiveHit> aim(Live* sim) const { return pick(sim,halfW,halfH); }
   std::optional<LiveHit> pick(Live* sim,double mx,double my) const {
     // Intersect the loaded columns first so even distant cameras work.
     auto info=liveInfo(sim);
@@ -88,6 +90,20 @@ struct Sight {
   }
 };
 
+enum class BlockAction { Break, Use, Place, Pick };
+struct BlockTarget { BlockAction action; Cell pos; };
+
+inline BlockTarget targetBlock(Live* sim, LiveHit hit, int button, bool sneak) {
+  if(button==0) return {BlockAction::Break,hit.block};
+  if(button==2) return {BlockAction::Pick,hit.block};
+  std::string_view name=liveState(sim,liveAt(sim,hit.block));
+  auto block=name.substr(0,name.find('['));
+  if(!sneak && (block=="lever" || block=="note_block" ||
+                block.ends_with("_fence_gate") || block.ends_with("_button")))
+    return {BlockAction::Use,hit.block};
+  return {BlockAction::Place,hit.adjacent};
+}
+
 class LiveSession {
   std::unique_ptr<Live,decltype(&liveClose)> handle{nullptr,liveClose};
   tuff::vkc::ModelBaker baker;
@@ -96,6 +112,7 @@ class LiveSession {
   bool first=true;
   using Pages=std::unordered_map<uint64_t,std::array<uint32_t,4096>>;
   Pages previous;
+  LiveModels liveModels;
   uint16_t model(uint32_t id) {
     if (auto i=models.find(id); i!=models.end()) return i->second;
     std::string spec=liveState(get(),id);
@@ -110,10 +127,31 @@ class LiveSession {
       }
     }
     auto sid=baker.internBlockState(name,props);
+    // An extending piston introduces a moving block and a head even if
+    // neither exists in the input. Reuse the device across those frames.
+    if(name=="piston" || name=="sticky_piston") {
+      const char* type=name=="sticky_piston"?"sticky":"normal";
+      for(const auto& [key,facing]:props) if(key=="facing") {
+        // A sticky piston also creates normal movers for its payload.
+        for(const char* mover:{"normal","sticky"})
+          baker.internBlockState("moving_piston",{{"facing",facing},{"type",mover}});
+        for(const char* value:{"false","true"})
+          baker.internBlockState("piston_head",{{"facing",facing},{"type",type},{"short",value}});
+      }
+    }
+    // A detached wall in a moving assembly loses its side connections.
+    if(name.ends_with("_wall")) {
+      auto detached=props;
+      for(auto& [k,v]:detached) {
+        if(k=="north" || k=="south" || k=="west" || k=="east") v="none";
+        if(k=="up") v="true";
+      }
+      baker.internBlockState(name,detached);
+    }
     // Prime the other half of common redstone switches so an edge can
     // reuse the texture atlas and GPU device.
     for(auto& [k,v]:props)
-      if(k=="lit" || k=="powered" || k=="triggered" || k=="enabled") {
+      if(k=="lit" || k=="powered" || k=="triggered" || k=="enabled" || k=="extended") {
         std::string old=v;
         v=v=="true"?"false":"true";
         baker.internBlockState(name,props);
@@ -125,6 +163,7 @@ public:
   int biome=0;
   Live* get() const {return handle.get();}
   LiveInfo info() const {return liveInfo(get());}
+  const auto& entities() const {return liveModels.entities();}
   LiveSession(const dda::RenderOptions& src, Cell dest, int preset, std::string* notice=nullptr):biome(preset) {
     if(_wcsicmp(src.schematicPath.extension().c_str(),L".litematic"))
       throw std::runtime_error("模拟需要 .litematic 文件");
@@ -171,7 +210,15 @@ public:
       } catch(...) {s.error=std::current_exception();}
     });
     if(scan.error) std::rethrow_exception(scan.error);
-    if(!first && !scan.changed && scan.keys.size()==previous.size()) return false;
+    const auto stats=info();
+    const bool entityChange=liveModels.collect(get(),stats);
+    if(!first && target && !scan.changed && scan.keys.size()==previous.size() && !liveModels.dirtyAtlas()) {
+      if(!entityChange) return false;
+      first=true;
+      liveModels.upload(*target);
+      first=false;
+      return true;
+    }
     first=true;
     if(previous.size()!=scan.keys.size()) {
       std::sort(scan.keys.begin(),scan.keys.end());
@@ -190,13 +237,16 @@ public:
       auto packed=PackedSection::packFrom(buf);
       if(!packed.isUniformAir()) region.sections.emplace(key,std::move(packed));
     }
-    auto [p,n,lo,hi,gt,chunks,entities,regions]=info();
+    auto [p,n,lo,hi,gt,chunks,entityCount,regions]=stats;
     dda::Scene world;
     world.bounds={p.x,p.y,p.z,p.x+n.x-1,p.y+n.y-1,p.z+n.z-1};
     std::string err;
     if(!dda::packLiveScene(sch,world.world,err)) renderFailure(err);
-    if(!target || atlasCount!=baker.internedStateCount()) {
+    const bool rebuild=!target || atlasCount!=baker.internedStateCount() || liveModels.dirtyAtlas();
+    if(rebuild) {
+      liveModels.prepare(baker);
       world.assets=baker.finalizeAssetPack();
+      liveModels.bake(world,baker,p);
       target=std::make_unique<Projection>(src,world);
       atlasCount=baker.internedStateCount();
       setBiome(biome,*target);
@@ -204,7 +254,8 @@ public:
     target->passCount=0;
     target->info.sizeX=n.x;target->info.sizeY=n.y;target->info.sizeZ=n.z;
     target->info.nonAirBlocks=count;
-    target->entityCount=entities;
+    if(rebuild || entityChange) liveModels.upload(*target);
+    target->entityCount=entityCount;
     first=false;
     return true;
   }

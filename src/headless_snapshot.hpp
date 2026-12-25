@@ -109,6 +109,9 @@ class GpuRaymarch {
               std::string& error, EntityRenderScene* details = nullptr, LoadProgress progress = {});
   // DDA-only, synchronous preview. Keeps device, atlas and pipelines alive.
   bool replaceVoxels(const RaymarchWorldData& world, std::string& error);
+  // Only for live scenes whose meshes and texture atlas have already been uploaded.
+  bool replaceInstances(const std::vector<EntityInstanceGpu>& instances,
+                        std::vector<EntityDrawBatch> batches, std::string& error);
   // Pass pixels for a single-band preview. RGBA remains valid until the next draw.
   // Without pixels the view is streamed to its PNG file.
   bool draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,

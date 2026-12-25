@@ -29,6 +29,9 @@ EntityRenderScene buildEntityRenderScene(
     const AssetPack& assets,
     double originX,
     double originY,
-    double originZ, LoadProgress progress = {});
+    double originZ, LoadProgress progress = {},
+    // For live prototypes, return the original entity index of each mesh
+    // instance after sorting. No static sign geometry is baked in this mode.
+    std::vector<uint32_t>* instanceSources = nullptr);
 
 } // namespace tuff::vkc

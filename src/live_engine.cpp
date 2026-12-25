@@ -128,23 +128,54 @@ void liveInspect(Live* sim,Cell p,char* dst,int capacity) {
     std::snprintf(dst,capacity,"%s",label.c_str());
   } catch(...) { dst[0]=0; }
 }
-int liveMarkers(const Live* sim,Marker* dst,int capacity) {
+int liveEntities(const Live* sim,LiveEntity* dst,int capacity) {
   int n=0;
-  for(auto& e:sim->world().gridEntities()) {
+  for(const auto& e:sim->world().gridEntities()) {
     if(e->removed) continue;
     if(n>=capacity) break;
     auto& m=dst[n++];
-    m.x=e->position.x; m.y=e->position.y+.25; m.z=e->position.z;
-    if(!e->itemStack.empty()){
-      std::string_view id=e->itemStack.id();
-      if(id.starts_with("minecraft:")) id.remove_prefix(10);
-      std::snprintf(m.label,sizeof m.label,"%.*s × %d",int(id.size()),id.data(),int(e->itemStack.count));
-    } else {
-      const char* name=e->isMinecart()?"矿车":
-        e->kind==GridEntityKind::PrimedTnt?"TNT":
-        e->kind==GridEntityKind::FallingBlock?"下落方块":"实体";
-      std::snprintf(m.label,sizeof m.label,"%s",name);
+    m={};
+    m.x=e->position.x; m.y=e->position.y; m.z=e->position.z;
+    m.id=e->id;
+    const char* type="";
+    const char* label=nullptr;
+    switch(e->kind) {
+      case GridEntityKind::Minecart:
+        m.yaw=e->yaw; m.pitch=e->pitch;
+        label="矿车";
+        switch(e->cartKind) {
+          case GridCartKind::Chest: type="chest_minecart"; break;
+          case GridCartKind::Furnace: type="furnace_minecart"; break;
+          case GridCartKind::Hopper: type="hopper_minecart"; break;
+          case GridCartKind::Tnt: type="tnt_minecart"; break;
+          case GridCartKind::CommandBlock: type="command_block_minecart"; break;
+          case GridCartKind::Spawner: type="spawner_minecart"; break;
+          default: type="minecart"; break;
+        }
+        break;
+      case GridEntityKind::PrimedTnt:
+        type="tnt"; label="TNT"; m.fuse=e->fuse;
+        break;
+      case GridEntityKind::FallingBlock: {
+        type="falling_block"; label="下落方块";
+        const auto name=e->blockState.name();
+        std::snprintf(m.resource,sizeof m.resource,"%.*s",int(name.size()),name.data());
+        break;
+      }
+      case GridEntityKind::Projectile:
+      case GridEntityKind::Item: {
+        type=e->isItemEntity()?"item":"projectile";
+        m.age=e->isItemEntity()?e->tickCount:0;
+        m.yaw=e->yaw; m.pitch=e->pitch;
+        std::string_view id=e->itemStack.id();
+        std::snprintf(m.resource,sizeof m.resource,"%.*s",int(id.size()),id.data());
+        if(id.starts_with("minecraft:")) id.remove_prefix(10);
+        std::snprintf(m.label,sizeof m.label,"%.*s × %d",int(id.size()),id.data(),int(e->itemStack.count));
+        break;
+      }
     }
+    std::snprintf(m.type,sizeof m.type,"%s",type);
+    if(label) std::snprintf(m.label,sizeof m.label,"%s",label);
   }
   return n;
 }

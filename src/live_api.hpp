@@ -14,7 +14,14 @@ struct LiveInfo {
   int64_t tick;
   int chunks, entities, regions;
 };
-struct Marker { double x,y,z; char label[96]; };
+// World coordinates here are the entity base, not a raised label position.
+struct LiveEntity {
+  double x,y,z;
+  float yaw,pitch;
+  int id,age,fuse;
+  char type[32], resource[128], label[96];
+  bool operator==(const LiveEntity&) const = default;
+};
 struct LiveError { char text[512]{}; char warning[256]{}; };
 using VisitSection = void(*)(void*, Cell, const uint32_t*);
 LIVE_API Live* liveOpen(const wchar_t* path, Cell origin, bool humid, LiveError* error);
@@ -26,6 +33,6 @@ LIVE_API bool liveSet(Live* sim, Cell p, const char* state, LiveError* error);
 LIVE_API uint32_t liveAt(const Live* sim, Cell p);
 LIVE_API const char* liveState(Live* sim, uint32_t id);
 LIVE_API void liveInspect(Live* sim, Cell p, char* dst, int capacity);
-LIVE_API int liveMarkers(const Live* sim, Marker* dst, int capacity);
+LIVE_API int liveEntities(const Live* sim, LiveEntity* dst, int capacity);
 LIVE_API void liveSections(const Live* sim, void* context, VisitSection visit);
 #undef LIVE_API

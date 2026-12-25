@@ -50,13 +50,13 @@ struct Input {
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
   }
 
-  void lock() {
+  void lock(int viewportCenterX = -1) {
     if (!focused || locked) return;
     dragButton = -1;
     GetCursorPos(&saved);
     RECT client;
     GetClientRect(window, &client);
-    POINT center{client.right/2, (client.bottom+captionHeight()-rim())/2};
+    POINT center{viewportCenterX>=0 ? viewportCenterX : client.right/2, (client.bottom+captionHeight()-rim())/2};
     ClientToScreen(window, &center);
     RECT clip{center.x, center.y, center.x+1, center.y+1};
     locked = ClipCursor(&clip) != FALSE;
@@ -548,22 +548,9 @@ struct Viewer : ProjectionSession {
     const bool fit = frameRequested || (!input.minimal && controls && ImGui::IsKeyPressed(ImGuiKey_F, false));
     frameRequested = false;
     bool moving = false;
-#ifdef TUFF_LIVE
-    if (lab) {
-      if (!fit && controls) moving=labMotion(w,h,ticks,overViewport);
-      if(running && sim && !waiting.valid() && !popup && input.focused) {
-        const double now=ImGui::GetTime();
-        if(now>=due) {
-          int count=std::min(4,1+int((now-due)*rate));
-          due=std::max(now,due)+double(count)/rate;
-          liveChange(count);
-        }
-      }
-    } else
-#endif
     if (!fit && controls && input.minimal && !input.locked) {
       moving = previewMotion(w, h, ticks);
-    } else if (!fit && controls) {
+    } else if (!fit && controls && (!lab || input.locked || !ImGui::IsAnyItemActive())) {
       auto pressed = [](ImGuiKey a, ImGuiKey b) {
         return int(ImGui::IsKeyDown(a) || ImGui::IsKeyDown(b));
       };
@@ -575,6 +562,19 @@ struct Viewer : ProjectionSession {
       if (input.locked) camera.turn(input.dx, input.dy);
       camera.move(forward, right, up, ImGui::GetIO().DeltaTime);
     }
+#ifdef TUFF_LIVE
+    if (lab) {
+      if (!fit && controls && input.locked) labClick(w,h);
+      if(running && sim && !waiting.valid() && !popup && input.focused) {
+        const double now=ImGui::GetTime();
+        if(now>=due) {
+          int count=std::min(4,1+int((now-due)*rate));
+          due=std::max(now,due)+double(count)/rate;
+          liveChange(count);
+        }
+      }
+    }
+#endif
     input.dx = input.dy = 0;
     const bool animated = !quality.rayTracing && quality.animateFluids && scene->hasAnimation;
     const bool unchanged = !fit && !moving && !resized && !dirty;
@@ -1092,7 +1092,7 @@ struct Viewer : ProjectionSession {
 #ifdef TUFF_LIVE
     if (!input.minimal && scene && !pending.valid() && !preparingRT.valid() && !waiting.valid() &&
         !saving.valid() && !paused && !popup && !io.WantTextInput &&
-        (ImGui::IsKeyPressed(ImGuiKey_F4,false) || (lab && ImGui::IsKeyPressed(ImGuiKey_Escape,false)))) {
+        ImGui::IsKeyPressed(ImGuiKey_F4,false)) {
       if(lab) endLab(); else loadLab();
     }
 #endif
@@ -1190,13 +1190,27 @@ struct Viewer : ProjectionSession {
 #ifdef TUFF_LIVE
         if(lab && viewWidth<w) {
           drawLab(viewWidth,top,bottom-top,w-viewWidth);
-          const char* hints=w>820*s?"左键  选取 / 使用     右键  放置     Shift + 左键  移除     中键  吸取     左拖  旋转     右拖  平移     滚轮  缩放":"左键选取    右键放置    Shift + 左键移除";
+          const char* hints=input.locked
+            ? (w>880*s ? "左键  破坏    右键  使用 / 放置    中键  吸取    滚轮  调速    Esc  释放鼠标"
+                       : "左键破坏   右键使用 / 放置   Esc 释放")
+            : "左键进入漫游    WASD / 方向键移动    滚轮调速";
           label(16*s,(bottom+h)/2,muted,hints);
+          char speed[64];
+          std::snprintf(speed,sizeof speed,"%.2f 格 / 秒",camera.speed);
+          if (ImGui::CalcTextSize(hints).x+ImGui::CalcTextSize(speed).x+52*s<w)
+            label(w-16*s-ImGui::CalcTextSize(speed).x,(bottom+h)/2,mint,speed);
         }
 #endif
-        if (!lab && !paused && !popup && !busy && !input.locked && overViewport && error.empty() &&
+        // Capture after dispatching simulation input. The first click only
+        // enters flight and must never break the block under the crosshair.
+        if (!paused && !popup && !busy && !input.locked && overViewport && error.empty() &&
             !ImGui::IsAnyItemActive() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
           if (settingsOpen) settingsOpen = false;
+#ifdef TUFF_LIVE
+          else if (lab) {
+            if (sim) input.lock(int(viewWidth/2));
+          }
+#endif
           else input.lock();
         }
         if (!busy && debugOpen) drawStats(top, bottom, settingsOpen ? settingsX : w);
@@ -1225,11 +1239,12 @@ struct Viewer : ProjectionSession {
       }
     }
     if (input.locked) {
+      const float aimX = viewWidth*.5f;
       ImGui::SetMouseCursor(ImGuiMouseCursor_None);
       for (float t : {3.f,1.f}) {
         ImU32 color = t>1 ? IM_COL32(0,0,0,150) : IM_COL32_WHITE;
-        d->AddLine({cx-8*s,cy},{cx+8*s,cy},color,t*s);
-        d->AddLine({cx,cy-8*s},{cx,cy+8*s},color,t*s);
+        d->AddLine({aimX-8*s,cy},{aimX+8*s,cy},color,t*s);
+        d->AddLine({aimX,cy-8*s},{aimX,cy+8*s},color,t*s);
       }
     }
     if (exporting) {

@@ -10,19 +10,16 @@ std::unique_ptr<Projection> original;
 std::unique_ptr<LiveSession> sim;
 Camera originalCamera;
 Quality originalQuality;
-bool running=false, markers=true;
-std::vector<Marker> markerBuffer;
+bool running=false, markers=false;
 double due=0;
 int rate=20, preset=0;
 int anchor[3]{0,64,0}, cursor[3]{0,64,0};
 char brush[256]="redstone_block";
 std::string liveMessage;
-int drag=-1;
-bool dragged=false;
 
 void endLab() {
+  input.unlock();
   running=lab=false;
-  drag=-1;
   sim.reset();
   if(original) {
     scene=std::move(original);
@@ -39,7 +36,6 @@ void loadLab() {
   liveMessage.clear();
   settingsOpen=running=false;
   lab=true;
-  drag=-1;
   try {
     waiting=std::async(std::launch::async,[src=scene->source,dest=Cell{anchor[0],anchor[1],anchor[2]},choice=preset]{
       Ready r;
@@ -86,45 +82,25 @@ void liveChange(int n,Cell pos={},const char* state=nullptr) {
     catch(const std::exception& e) {running=false;liveMessage=e.what();}
 }
 
-bool labMotion(int w,int h,float ticks,bool over) {
-  auto& io=ImGui::GetIO();
-  if(!sim || waiting.valid()) return false;
-  bool moved=false;
-  if(over && ticks){camera.zoom(ticks); moved=true;}
-  if(over && drag<0) {
-    for(int i=0;i<3;i++) if(ImGui::IsMouseClicked(i)) {drag=i;dragged=false;break;}
+void labClick(int w,int h) {
+  if(!sim || waiting.valid()) return;
+  const int button=ImGui::IsMouseClicked(ImGuiMouseButton_Left)?0:
+                   ImGui::IsMouseClicked(ImGuiMouseButton_Right)?1:
+                   ImGui::IsMouseClicked(ImGuiMouseButton_Middle)?2:-1;
+  if(button<0) return;
+  auto hit=Sight(camera,w,h).aim(sim->get());
+  if(!hit) return;
+  auto [action,p]=targetBlock(sim->get(),*hit,button,ImGui::GetIO().KeyShift);
+  if(action==BlockAction::Place && p==hit->block) return;
+  cursor[0]=p.x; cursor[1]=p.y; cursor[2]=p.z;
+  switch(action) {
+    case BlockAction::Break: liveChange(0,p,"air"); break;
+    case BlockAction::Place: liveChange(0,p,brush); break;
+    case BlockAction::Use: liveChange(0,p); break;
+    case BlockAction::Pick:
+      std::snprintf(brush,sizeof brush,"%s",liveState(sim->get(),liveAt(sim->get(),p)));
+      break;
   }
-  if(drag>=0) {
-    if(ImGui::IsMouseDragging(drag,4*scale)) dragged=true;
-    if(dragged && ImGui::IsMouseDown(drag)) {
-      auto d=io.MouseDelta;
-      if(drag==0) camera.orbit(d.x,d.y,h);
-      else {
-        double k=2*camera.orbitDistance*std::tan(camera.fov*Camera::pi/360.)/h;
-        camera.translateView(-d.x*k,d.y*k,0);
-      }
-      moved=d.x!=0 || d.y!=0;
-    }
-    if(!ImGui::IsMouseDown(drag)) {
-      if(!dragged && over && ImGui::IsMouseReleased(drag)) {
-        auto hit=Sight(camera,w,h).pick(sim->get(),io.MousePos.x,io.MousePos.y-std::round(52*scale));
-        if(hit) {
-          Cell p=drag==1?hit->adjacent:hit->block;
-          cursor[0]=p.x; cursor[1]=p.y; cursor[2]=p.z;
-          const char* name=liveState(sim->get(),liveAt(sim->get(),hit->block));
-          const auto block=std::string_view(name).substr(0,std::string_view(name).find('['));
-          if(drag==2) std::snprintf(brush,sizeof brush,"%s",name);
-          else if(drag==1) liveChange(0,p,brush);
-          else if(io.KeyShift) liveChange(0,p,"air");
-          else if(block=="lever" || block=="note_block" ||
-                  block.ends_with("_fence_gate") || block.ends_with("_button")) liveChange(0,p);
-        }
-      }
-      drag=-1;
-      dragged=false;
-    }
-  }
-  return moved;
 }
 
 void drawLab(float width,float top,float height,float side) {
@@ -134,15 +110,14 @@ void drawLab(float width,float top,float height,float side) {
   auto cell=[&]{return Cell{cursor[0],cursor[1],cursor[2]};};
   if(sim && !loading){
     Sight sight(camera,int(width),int(height));
-    auto mouse=ImGui::GetIO().MousePos;
+    auto mouse=input.locked?ImVec2{width/2,top+height/2}:ImGui::GetIO().MousePos;
     std::optional<LiveHit> hit;
-    if(!ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) && mouse.x>=0 && mouse.x<width &&
-       mouse.y>=top && mouse.y<top+height && !dragged)
-      hit=sight.pick(sim->get(),mouse.x,mouse.y-top);
+    if(input.locked && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup))
+      hit=sight.aim(sim->get());
     d->PushClipRect({0,top},{width,top+height},true);
     auto p=hit?hit->block:cell();
     ImVec2 corners[8];bool visible[8];
-    for(int i=0;i<8;i++){
+    if(hit || !input.locked) for(int i=0;i<8;i++){
       auto& pt=corners[i];
       visible[i]=sight.project(double(p.x)+(i&1),double(p.y)+((i>>1)&1),
                                double(p.z)+((i>>2)&1),pt.x,pt.y);
@@ -151,14 +126,13 @@ void drawLab(float width,float top,float height,float side) {
         d->AddLine(pt,corners[i-bit],hit?mint:IM_COL32(255,216,128,182),1.5f*s);
     }
     if(markers) {
-      const int capacity=sim->info().entities;
-      markerBuffer.resize(capacity);
-      const int count=liveMarkers(sim->get(),markerBuffer.data(),capacity);
+      const auto& markerBuffer=sim->entities();
+      const int count=int(markerBuffer.size());
       bool labeled=false;
       for(int i=0;i<count;i++){
         const auto& m=markerBuffer[i];
         float x,y;
-        if(!sight.project(m.x,m.y,m.z,x,y)) continue;
+        if(!sight.project(m.x,m.y+.3,m.z,x,y)) continue;
         y+=top;
         if(x<0 || x>=width || y<top || y>=top+height) continue;
         const auto color=std::string_view(m.label)=="TNT"?IM_COL32(255,110,85,255):mint;
@@ -247,9 +221,9 @@ void drawLab(float width,float top,float height,float side) {
     ImGui::TextDisabled("重载和退出会清除临时修改");
     if(sim) {
       header("方块编辑");
-      if(ImGui::CollapsingHeader("鼠标操作")) {
-        ImGui::TextUnformatted("左键选取或使用\n支持拉杆、按钮、栅栏门、音符盒\n右键在相邻格放置所选方块\nShift + 左键移除，中键吸取状态\n左拖旋转，右拖平移，滚轮缩放");
-        ImGui::TextDisabled("也可输入坐标后点击写入");
+      if(ImGui::CollapsingHeader("漫游与方块操作")) {
+        ImGui::TextUnformatted("左键进入漫游，Esc 释放鼠标\nWASD / 方向键移动，鼠标转向\n空格上升，Shift 下降，滚轮调速\n左键破坏，右键使用或放置\nShift + 右键强制放置，中键吸取");
+        ImGui::TextDisabled("可使用拉杆、按钮、栅栏门和音符盒");
       }
       const char* names[]{"红石块","拉杆","红石粉","红石灯","石头","草方块","侦测器","按钮"};
       const char* ids[]{"redstone_block","lever[face=floor,facing=north]","redstone_wire","redstone_lamp","stone","grass_block","observer[facing=north]","stone_button[face=floor,facing=north]"};
@@ -271,7 +245,9 @@ void drawLab(float width,float top,float height,float side) {
       char desc[1024]{};
       liveInspect(sim->get(),cell(),desc,sizeof desc);
       ImGui::TextWrapped("%s",desc);
-      ImGui::Checkbox("实体标记",&markers);
+      if(ImGui::Checkbox("实体模型",&quality.entities)) dirty=true;
+      ImGui::SameLine();
+      ImGui::Checkbox("标记",&markers);
       ImGui::SameLine();
       ImGui::TextDisabled("%d 个实体",info.entities);
       ImGui::TextDisabled("X %d … %d   Z %d … %d",info.min.x,info.max.x,info.min.z,info.max.z);

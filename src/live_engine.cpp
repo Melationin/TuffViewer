@@ -76,6 +76,12 @@ bool liveSet(Live* sim,Cell p,const char* state,LiveError* error) {
         throw std::runtime_error("Block change rejected");
     } else {
       auto s=w.getBlock(pos);
+      if (s.block().isFenceGate()) {
+        // No player orientation in projection mode. Keep the authored facing.
+        const auto next=s.with(PropertyKind::Open,std::uint8_t(s.getView("open")!="true"));
+        if (!w.setBlock(pos,next,10)) throw std::runtime_error("Gate change rejected");
+        return;
+      }
       if (s.is(Blocks::NOTE_BLOCK)) {
         const auto note=static_cast<std::uint8_t>((propertyValue(s,PropertyKind::Note,0)+1)%25);
         const auto next=s.with(PropertyKind::Note,note);
@@ -86,7 +92,7 @@ bool liveSet(Live* sim,Cell p,const char* state,LiveError* error) {
         return;
       }
       if (!redstone_sim::leverUseT(w,pos,s) && !redstone_sim::buttonUseT(w,pos,s))
-        throw std::invalid_argument("Select a lever, note block or unpressed button");
+        throw std::invalid_argument("Select a lever, fence gate, note block or unpressed button");
     }
   });
 }

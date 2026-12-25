@@ -116,7 +116,8 @@ bool labMotion(int w,int h,float ticks,bool over) {
           if(drag==2) std::snprintf(brush,sizeof brush,"%s",name);
           else if(drag==1) liveChange(0,p,brush);
           else if(io.KeyShift) liveChange(0,p,"air");
-          else if(block=="lever" || block=="note_block" || block.ends_with("_button")) liveChange(0,p);
+          else if(block=="lever" || block=="note_block" ||
+                  block.ends_with("_fence_gate") || block.ends_with("_button")) liveChange(0,p);
         }
       }
       drag=-1;
@@ -247,7 +248,7 @@ void drawLab(float width,float top,float height,float side) {
     if(sim) {
       header("方块编辑");
       if(ImGui::CollapsingHeader("鼠标操作")) {
-        ImGui::TextUnformatted("左键选取，使用拉杆、按钮、音符盒\n右键在相邻格放置所选方块\nShift + 左键移除，中键吸取状态\n左拖旋转，右拖平移，滚轮缩放");
+        ImGui::TextUnformatted("左键选取或使用\n支持拉杆、按钮、栅栏门、音符盒\n右键在相邻格放置所选方块\nShift + 左键移除，中键吸取状态\n左拖旋转，右拖平移，滚轮缩放");
         ImGui::TextDisabled("也可输入坐标后点击写入");
       }
       const char* names[]{"红石块","拉杆","红石粉","红石灯","石头","草方块","侦测器","按钮"};

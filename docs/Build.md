@@ -35,7 +35,7 @@ python "$tuff/tests/projection_cli_smoke.py" --generate build-live/samples --exe
 cmake --install build-live --component Viewer --prefix build-live/portable
 ```
 
-无配方时在 Python 命令末尾加 `--no-recipes`。可在 `live_smoke` 的参数后追加 W1 V3.1 的 800×83×800 投影路径和输出 PNG 路径，验证 410 区域导入、GPU 渲染及启动后 1,000 GT 的矿车和 TNT 数量。测试不会改写输入文件。
+无配方时在 Python 命令末尾加 `--no-recipes`。可在 `live_smoke` 的参数后追加世吞投影路径和输出 PNG 路径，验证多区域导入、GPU 渲染与 1,000 GT 运行。支持 2596 无车无铁砧墙版（800×81×800，386 区域，栅栏门启动）和 W1 V3.1（800×83×800，410 区域，音符盒启动）。测试不会改写输入文件。
 
 ## 生成发布文件
 

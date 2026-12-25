@@ -103,9 +103,11 @@ int wmain(int argc,wchar_t** argv) try {
     LiveSession eater(src,{0,64,0},0,&notice);
     std::unique_ptr<Projection> scene;
     const auto stats=eater.info();
-    check(stats.regions==410 && stats.chunks==2500 && stats.entities==133 &&
-          stats.size==Cell{800,83,800} && notice.find("20060210")!=std::string::npos,"W1 import");
-    check(eater.refresh(src,scene) && scene->info.nonAirBlocks==70112,"W1 live blocks");
+    const bool noWall=stats.size==Cell{800,81,800};
+    check(stats.chunks==2500 && notice.find("20060210")!=std::string::npos,"W1 import");
+    if(noWall) check(stats.regions==386 && stats.entities==0,"no-wall layout");
+    else check(stats.regions==410 && stats.entities==133 && stats.size==Cell{800,83,800},"W1 layout");
+    check(eater.refresh(src,scene) && scene->info.nonAirBlocks==(noWall?60823:70112),"W1 live blocks");
     Camera view;
     view.pose.pitch=-.65f;
     view.fit(scene->bounds,16./9.);
@@ -115,26 +117,34 @@ int wmain(int argc,wchar_t** argv) try {
           image.writeBandRgba(pixels,scene->cfg.height) && image.finish(),"W1 snapshot");
     std::cout<<"W1 regions="<<stats.regions<<" chunks="<<stats.chunks<<" blocks="<<scene->info.nonAirBlocks
              <<" entities="<<stats.entities<<std::endl;
-    eater.set({2,101,3},nullptr);
-    check(std::string(liveState(eater.get(),liveAt(eater.get(),{2,101,3}))).find("note=1")!=std::string::npos,"tune");
-    for(int step=1;step<=4;++step) {
-      eater.step(250);
+    const Cell trigger=noWall?Cell{4,87,793}:Cell{2,101,3};
+    eater.set(trigger,nullptr);
+    check(std::string(liveState(eater.get(),liveAt(eater.get(),trigger))).find(
+        noWall?"open=true":"note=1")!=std::string::npos,"station input");
+    int peakTnt=0;
+    for(int step=1;step<=100;++step) {
+      eater.step(10);
       const auto st=eater.info();
       std::vector<Marker> all(st.entities);
       int n=liveMarkers(eater.get(),all.data(),st.entities);
       auto count=[&](std::string_view name){
         return std::count_if(all.begin(),all.begin()+n,[&](auto& m){return m.label==name;});
       };
+      peakTnt=std::max(peakTnt,int(count("TNT")));
+      if(step%25!=0) continue;
       std::cout<<"GT="<<st.tick<<" entities="<<n<<" carts="<<count("矿车")<<" TNT="<<count("TNT")
                <<" falling="<<count("下落方块")<<std::endl;
-      check(count("矿车")==133 && count("TNT")== (step==4?1064:0),"W1 minecart/TNT checkpoint");
-      if(step==4) {
+      if(noWall) check(count("矿车")==0,"unexpected cart");
+      else check(count("矿车")==133 && count("TNT")== (step==100?1064:0),"W1 minecart/TNT checkpoint");
+      if(step==100) {
         std::map<std::string,int> groups;
         for(const auto& m:all) ++groups[m.label];
         for(const auto& [label,num]:groups) if(num>10) std::cout<<label<<"="<<num<<" ";
         std::cout<<std::endl;
       }
     }
+    std::cout<<"Peak primed TNT (10 GT samples)="<<peakTnt<<std::endl;
+    check(peakTnt>0,"no TNT fired");
     check(eater.refresh(src,scene),"W1 changed after startup");
     check(scene->draw(view,1600,900,false,Quality{},false)!=nullptr,"W1 updated render");
   }

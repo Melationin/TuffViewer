@@ -26,6 +26,7 @@
 #include "tuff/simulation/entity_tick_pass.hpp"
 #include "tuff/simulation/projection_dispense.hpp"
 #include "tuff/simulation/projection_recipes.hpp"
+#include "tuff/simulation/rail_core.hpp"
 #include "tuff/simulation/neighbor_updater.hpp"
 #include "tuff/simulation/piston_core.hpp"
 #include "tuff/simulation/redstone/common.hpp"
@@ -3006,6 +3007,30 @@ struct ContainerWorldTraits<ProjectionWorld<SizeX, SizeZ>>
 template <std::size_t SizeX, std::size_t SizeZ>
 using FixedGridContainerTraits =
     sim::ContainerWorldTraits<ProjectionWorld<SizeX, SizeZ>>;
+
+namespace rail_core {
+
+template <std::size_t SizeX, std::size_t SizeZ>
+struct RailWorldTraits<ProjectionWorld<SizeX, SizeZ>> {
+  using W = ProjectionWorld<SizeX, SizeZ>;
+
+  static bool isSignalSource(const W &w, const BlockState &state) {
+    return w.isSignalSource(state);
+  }
+  static bool faceSturdyRigidUp(W &w, Pos pos, const BlockState &state) {
+    return faceSturdyT(w, pos, state, Direction::Up, SupportType::Rigid);
+  }
+  static void dropBlockLoot(W &, Pos, const BlockState &) noexcept {}
+  static bool isMinecart(const GridEntity *entity) noexcept {
+    return entity && entity->isMinecart();
+  }
+  static void updateNeighbourForOutputSignal(W &w, Pos pos, const Block &block) {
+    // The cart's inventory can change while the rail stays powered.
+    w.updateNeighbourForOutputSignal(pos, BlockRef(block));
+  }
+};
+
+} // namespace rail_core
 
 namespace sculk_sim {
 

@@ -145,6 +145,42 @@ void testRailSlopeRequiresConnection() {
   }
 }
 
+void testDetectorRailInventoryRefresh() {
+  for (auto kind : {GridCartKind::Hopper, GridCartKind::Chest}) {
+    for (int distance : {1, 2}) {
+      litematicWorld w(16, 16, 63, 68);
+      init(w);
+      const Pos rail{7, 64, 7}, read{7 + distance, 64, 7};
+      for (int x = 7; x <= read.x; ++x)
+        w.rawSetBlock({x, 63, 7}, Blocks::STONE.defaultState());
+      w.setBlock(rail, Blocks::DETECTOR_RAIL.defaultState());
+      if (distance == 2)
+        w.setBlock({8, 64, 7}, Blocks::STONE.defaultState());
+      w.setBlock(read, Blocks::COMPARATOR.defaultState().with("facing", "west"));
+      run(w, 6);
+
+      auto *cart = w.addGridEntity(
+          GridEntity::makeMinecart({7.5, 64.0625, 7.5}, kind));
+      assert(cart && cart->cargo);
+      const int signal = kind == GridCartKind::Hopper ? 3 : 1;
+      // Vanilla 26.1: entry at GT 1, checks at 21 and 41, comparator +2 GT.
+      for (int gt = 1; gt <= 46; ++gt) {
+        w.tick();
+        assert(poweredOf(w.getBlock(rail)) == (gt < 41));
+        assert(w.comparatorOutput(read) == (gt >= 23 && gt < 43 ? signal : 0));
+        if (gt == 6) {
+          cart->cargo->setItem(0, ItemStack(Items::STONE, 64));
+          assert(w.detectorCartSignal(rail) == signal);
+        } else if (gt == 26) {
+          const auto old = cart->position;
+          cart->setPos(7.5, 64.0625, 11.5);
+          w.synchronizeEntityAfterMove(*cart, old);
+        }
+      }
+    }
+  }
+}
+
 void testDispenserWaterloggedSlab() {
   for (bool wet : {false, true}) {
     litematicWorld w(16, 16, 63, 68);
@@ -649,6 +685,7 @@ int main() {
   testLitematicPaletteParity();
   runtimeDimensions();
   testRailSlopeRequiresConnection();
+  testDetectorRailInventoryRefresh();
   testDispenserWaterloggedSlab();
   testEditedInventoryComparator();
   sleepAndTransfer();

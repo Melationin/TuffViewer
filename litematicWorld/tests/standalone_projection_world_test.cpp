@@ -119,6 +119,79 @@ GridEntity *cart(Grid &w, Vec3 pos, GridCartKind type) {
   return e;
 }
 
+void testProjectionFarmMobs() {
+  auto floor = [](auto &w) {
+    init(w);
+    for (int x = 0; x < 32; ++x)
+      for (int z = 0; z < 32; ++z)
+        w.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+  };
+  for (int water : {0, 1, 2}) {
+    litematicWorld w(32, 32, 63, 72);
+    floor(w);
+    for (int y = 0; y < water; ++y)
+      for (int x = 0; x < 32; ++x)
+        for (int z = 0; z < 32; ++z)
+          w.rawSetBlock({x, 64 + y, z}, Blocks::WATER.defaultState());
+    assert(ProjectionGolem::canSpawn(w, {16, 64, 16}) == (water < 2));
+    auto *z = w.addGridEntity(
+        GridEntity::makeMob({16.5, 64, 19.5}, GridMobKind::Zombie));
+    z->mob->noAi = true;
+    for (int i = -1; i <= 1; ++i) {
+      auto *v = w.addGridEntity(
+          GridEntity::makeMob({16.5 + i, 64, 16.5}, GridMobKind::Villager));
+      v->mob->lastSlept = 0;
+    }
+    run(w, 100);
+    assert(w.gridEntityCount() == (water < 2 ? 5u : 4u));
+    if (water < 2) {
+      const auto &g = w.gridEntities().back();
+      assert(g->mob && g->mob->kind == GridMobKind::IronGolem);
+      assert(g->blockPosition().y == 64);
+    }
+    run(w, 100);
+    assert(w.gridEntityCount() == (water < 2 ? 5u : 4u));
+  }
+  for (int variant : {0, 1, 2, 3}) {
+    litematicWorld w(32, 32, 63, 72);
+    floor(w);
+    const Pos egg{8, 64, 4};
+    w.rawSetBlock(egg, Blocks::TURTLE_EGG.defaultState());
+    if (variant == 1)
+      w.mobGriefing = false;
+    if (variant == 2)
+      w.rawSetBlock({8, 66, 4}, Blocks::STONE.defaultState());
+    auto *p = w.addGridEntity(GridEntity::makeMob(
+        {8.5, 64, 12.5},
+        variant == 3 ? GridMobKind::Zombie : GridMobKind::ZombifiedPiglin));
+    run(w, 312);
+    const bool allowed = variant == 0 || variant == 3;
+    assert(w.getBlock(egg).isAir() == allowed);
+    if (allowed)
+      assert(std::abs(p->position.z - 4.5) < 1.2);
+  }
+  litematicWorld w(32, 32, 63, 72);
+  floor(w);
+  auto *p =
+      w.addGridEntity(GridEntity::makeMob({2.5, 64, 8.5}, GridMobKind::Pig));
+  w.setGameTime(32);
+  assert(ProjectionNavigation::moveTo(w, *p, {12, 64, 8}));
+  run(w, 2);
+  w.setBlock({7, 64, 8}, Blocks::STONE.defaultState(), 3);
+  assert(p->mob->lastRepath == 34);
+  w.setBlock({7, 65, 8}, Blocks::STONE.defaultState(), 3);
+  assert(p->mob->delayed);
+  bool detour = false;
+  for (int i = 0; i < 120; ++i) {
+    w.tick();
+    if (w.gameTime()==55) assert(p->mob->lastRepath==55 && !p->mob->delayed);
+    if (std::abs(p->position.z - 8.5) > .75)
+      detour = true;
+    assert(w.noCollision(p->boundingBox()));
+  }
+  assert(detour && p->position.x > 11.5);
+}
+
 void testRailSlopeRequiresConnection() {
   for (const Block *rail : {&Blocks::RAIL, &Blocks::POWERED_RAIL,
                             &Blocks::ACTIVATOR_RAIL, &Blocks::DETECTOR_RAIL}) {
@@ -679,6 +752,7 @@ static void testLitematicPaletteParity() {
 }
 
 int main() {
+  testProjectionFarmMobs();
   testChestPullUpdates(true);
   testChestPullUpdates(false);
   testLateChestComparator();

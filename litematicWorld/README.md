@@ -61,12 +61,14 @@ python3 litematicWorld/tests/projection_cli_smoke.py --generate build-projection
 | 发射器、投掷器 | 容器与矿车转移、发射矿车、TNT、桶、箭、雪球、火焰弹，木按钮和标靶响应 | 不模拟完整的实体命中、伤害与附魔。船、药水、骨粉、刷怪蛋等未接入的特殊用途可能按普通物品抛出 |
 | 合成器、熔炉系 | 有序、无序配方，镜像与偏移、返还物、烧炼、燃料与进度 | 无动态特殊配方、数据包覆盖和经验结算 |
 | 矿车 | 普通、运输、漏斗、动力和 TNT 矿车，激活铁轨、探测铁轨、库存、燃料和引信 | 使用默认矿车行为。命令方块与刷怪笼矿车需要宿主回调，命令行不导入这两类车 |
-| 骑乘 | 上下车、换车、拒绝循环、嵌套乘客、座位同步和移除解绑 | 仅适用于已建模实体。命令行支持矿车及其嵌套矿车乘客，无玩家、生物 AI 或网络同步 |
+| 骑乘 | 上下车、换车、拒绝循环、嵌套乘客、座位同步和移除解绑 | 仅适用于已建模实体。命令行支持矿车及其嵌套矿车乘客，无真实玩家或网络同步 |
+| 载具容器 | Viewer 右键读写漏斗矿车、运输矿车、箱船、箱筏与驯服的成年带箱骡子，右键给动力矿车加燃料 | 创造式编辑，无背包扣费、骑乘操作、骡子装备编辑或完整船只驾驶 |
+| 生物 | 近期睡过的村民在僵尸威胁下尝试召唤铁傀儡，僵尸和僵尸猪灵寻找并踩碎海龟蛋，猪可由宿主指定目标绕障 | 只实现这些场景，支持成年个体、NoAI 和村民 last_slept。没有完整 Brain、睡眠、战斗或自然行为调度。地面寻路限四方向和 4096 节点，移动与破蛋时刻可能有差异 |
 
 ### 文件与世界边界
 
 - 仅支持 gzip 压缩的单区域和多区域 Litematica v6/v7，SubVersion 1。MinecraftDataVersion 与 26.1 的 4786 不同只会提示，继续按 26.1 的方块和物品定义读取，不做 DataFixer 转换。无法识别的状态或不支持的数据仍会报错。支持反向选区。压缩文件上限 16 MiB，解压上限 64 MiB。
-- 导入常规库存、漏斗冷却、合成器禁用槽、炉子进度、比较器输出、矿车及计划刻。告示牌只模拟方块状态，不渲染文字或执行文字事件。未知方块、不支持的实体或方块实体字段、复杂物品组件、待生成战利品及运动中活塞等会报错。没有旧版数据升级。
+- 导入常规库存、漏斗冷却、合成器禁用槽、炉子进度、比较器输出、矿车及计划刻。告示牌只模拟方块状态，不渲染文字或执行文字事件。未知方块、未支持的实体类型或方块实体字段、复杂物品组件、待生成战利品及运动中活塞等会报错。生物只恢复已建模字段，其余记忆与属性不保证保留。没有旧版数据升级。
 - 仍需让移动结构和弹射轨迹远离边界。程序使用普通 `tick()`，不运行随机刻、完整光照、跨维传送或动态区块加载。支持读取方块状态不保证该方块的所有机制均已实现。
 
 ## 嵌入 C++
@@ -91,4 +93,4 @@ int main() {
 
 用 `setContainerItem` 写入库存。如果直接修改容器的 `inv`，随后调用 `setContainerChanged(pos)` 通知监听者。自定义配方用 `setCraftingMatcher` 与 `setSmeltingMatcher`。如需命令方块或刷怪笼矿车，应显式设置 `cartCommand` 或 `cartSpawner`，缺少回调时执行该行为会报错。
 
-[命令行样例](tests/projection_cli_smoke.py)、[投影世界](tests/standalone_projection_world_test.cpp)、[发射器](tests/standalone_projection_dispense_test.cpp)和[配方](tests/standalone_projection_recipes_test.cpp)覆盖 C++ 行为回归。[区段差分测试](tests/standalone_projection_world_test.cpp)逐格对照完整世界区段的调色板，检查状态、位宽与页大小。尚未对这组投影进行真实 Java 26.1 服务端逐刻差分。
+[命令行样例](tests/projection_cli_smoke.py)、[投影世界](tests/standalone_projection_world_test.cpp)、[发射器](tests/standalone_projection_dispense_test.cpp)和[配方](tests/standalone_projection_recipes_test.cpp)覆盖 C++ 行为回归。[区段差分测试](tests/standalone_projection_world_test.cpp)逐格对照完整世界区段的调色板，检查状态、位宽与页大小。可用上面的样例生成命令创建 dry、wet、eggs 和 carts 投影。前两个运行 100 刻检查铁傀儡，eggs 运行 312 刻检查四颗蛋，carts 用于 Viewer 交互。已与 Java 26.1 服务端对照这些场景的关键行为，未做整个投影逐刻等价验证。

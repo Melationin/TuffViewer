@@ -29,6 +29,9 @@ class LiveModels {
     if(added) {
       auto& model=prototypes.emplace_back();
       model.id=std::string_view(e.type)=="projectile"?"item":e.type;
+      if(model.id.ends_with("_chest_boat"))
+        model.variantStr=model.id.substr(0,model.id.size()-11);
+      if(model.id=="bamboo_chest_raft") {model.id="chest_boat";model.variantStr="bamboo";}
       model.yaw=180; // identity in buildEntityRenderScene
       if(model.id=="item") model.itemId=e.resource;
       if(model.id=="falling_block") model.blockStateName=e.resource;
@@ -49,7 +52,8 @@ class LiveModels {
       pos.y-=.24f;
       yaw=glm::radians(180.f-e.yaw);
       pitch=glm::radians(e.pitch);
-    } else if(kind.ends_with("minecart")) {
+    } else if(kind.ends_with("minecart") || kind.ends_with("_chest_boat") || kind=="bamboo_chest_raft" || kind=="mule" || kind=="villager" || kind=="pig" ||
+              kind=="zombie" || kind=="zombified_piglin" || kind=="iron_golem") {
       yaw=glm::radians(180.f-e.yaw);
       pitch=glm::radians(-e.pitch);
     } else if(kind=="tnt") {

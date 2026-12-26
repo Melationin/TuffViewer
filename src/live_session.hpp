@@ -35,7 +35,7 @@ inline constexpr Biome biomes[]{
   {"积雪的平原",0.f,.5f,0x3f76e4}, {"针叶林",.25f,.8f,0x3f76e4}
 };
 
-struct LiveHit { Cell block, adjacent; };
+struct LiveHit { Cell block, adjacent; double depth=0; };
 struct Sight {
   std::array<double,3> eye,forward,right,up;
   double halfW,halfH,focal;
@@ -53,8 +53,37 @@ struct Sight {
     sy=float(halfH-focal*dot(up)/depth);
     return true;
   }
+  const LiveEntity* pickVehicle(const std::vector<LiveEntity>& entities,double limit) const {
+    const LiveEntity* result=nullptr;
+    for(const auto& e:entities) {
+      const std::string_view type=e.type;
+      const bool boat=type.ends_with("_chest_boat") || type=="bamboo_chest_raft";
+      const bool mule=type=="mule";
+      if(!boat && !mule && !type.ends_with("minecart")) continue;
+      const double radius=boat?.6875:mule?.6982422:.49;
+      const double height=boat?.5625:mule?1.6:.7;
+      const double low[]{e.x-radius,e.y,e.z-radius},high[]{e.x+radius,e.y+height,e.z+radius};
+      double enter=0,leave=limit;
+      for(int i=0;i<3;i++) {
+        if(std::abs(forward[i])<1e-12) {
+          if(eye[i]<low[i] || eye[i]>high[i]) {leave=-1;break;}
+          continue;
+        }
+        double a=(low[i]-eye[i])/forward[i],b=(high[i]-eye[i])/forward[i];
+        enter=std::max(enter,std::min(a,b));
+        leave=std::min(leave,std::max(a,b));
+      }
+      if(enter<=leave && enter<limit) {result=&e;limit=enter;}
+    }
+    return result;
+  }
   template<class View> std::optional<LiveHit> aim(View* sim) const { return pick(sim,halfW,halfH); }
-  template<class View> std::optional<LiveHit> pick(View* sim,double mx,double my) const {
+  const LiveEntity* aimVehicle(const LiveGrid* grid,const std::vector<LiveEntity>& entities) const {
+    // Test the first solid cell behind rails/water as the occlusion limit.
+    auto block=pick(grid,halfW,halfH,true);
+    return pickVehicle(entities,block?block->depth:1e12);
+  }
+  template<class View> std::optional<LiveHit> pick(View* sim,double mx,double my,bool vehicleRay=false) const {
     // Intersect the loaded columns first so even distant cameras work.
     auto info=liveInfo(sim);
     int lo[]{info.min.x,info.min.y,info.min.z},hi[]{info.max.x,info.max.y,info.max.z};
@@ -82,9 +111,18 @@ struct Sight {
     }
     while(begin<end) {
       Cell hit{p[0],p[1],p[2]};
-      if(liveAt(sim,hit)) {
-        if(face>=0) p[face]-=step[face];
-        return LiveHit{hit,{p[0],p[1],p[2]}};
+      if(auto id=liveAt(sim,hit)) {
+        bool occludes=true;
+        if(vehicleRay) {
+          std::string_view name=liveState(sim,id);
+          name=name.substr(0,name.find('['));
+          if(name.starts_with("minecraft:")) name.remove_prefix(10);
+          occludes=name!="water" && name!="rail" && !name.ends_with("_rail");
+        }
+        if(occludes) {
+          if(face>=0) p[face]-=step[face];
+          return LiveHit{hit,{p[0],p[1],p[2]},begin};
+        }
       }
       face=int(std::min_element(next,next+3)-next);
       begin=next[face]; next[face]+=delta[face]; p[face]+=step[face];
@@ -230,10 +268,13 @@ public:
     if(worker && requested!=p) {worker->inspect(p);requested=p;}
     return inspected==p?description:liveState(&mirror,mirror.at(p));
   }
-  uint64_t watch(Cell p,bool on) {
+  uint64_t fuel(int cart,double x,double z) {
+    return worker->fuel(cart,x,z,creative.held().id);
+  }
+  uint64_t watch(Cell p,bool on,int cart=0) {
     inventory.reset();
     requested=p;
-    return worker->inspect(p,on);
+    return worker->inspect(p,on,cart);
   }
   const LiveInventory* contents(Cell p) const {return inspected==p?inventory.get():nullptr;}
   uint64_t edit(const LiveSlot& slot,SlotAction action,const std::string& id) {

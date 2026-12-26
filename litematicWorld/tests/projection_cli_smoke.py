@@ -75,8 +75,46 @@ def fixture():
 def region(root): return root["Regions"][1]["tiny"][1]
 def write(path, root):
     path.write_bytes(gzip.compress(bytes([10])+string("")+payload(10, root), mtime=0))
+def farm_fixture(name):
+    root = fixture()
+    r = region(root)
+    r["Position"] = (10, vec(0, 63, 0))
+    r["Size"] = (10, vec(32, 8, 32))
+    r["TileEntities"] = (9, (10, []))
+    r["BlockStatePalette"] = (9, (10, [state("air"), state("stone"),
+                                               state("water", level="0"),
+                                               state("turtle_egg", eggs="1", hatch="0")]))
+    cells = [1]*1024 + [0]*7168
+    def mob(kind, x, z, **nbt):
+        return dict(id=(8, "minecraft:"+kind), Pos=(9, (6, [x+.5, 1., z+.5])), **nbt)
+    if name == "eggs":
+        es = []
+        for x in (4, 12, 20, 28):
+            cells[1024 + 4*32 + x] = 3
+            es.append(mob("zombified_piglin", x, 12))
+    elif name == "carts":
+        r["BlockStatePalette"][1][1][2] = state("rail", shape="east_west", waterlogged="false")
+        for x in range(1,31):
+            cells[1024 + 4*32 + x] = 2
+        es = [mob(k+"_minecart", 5+3*i, 4) for i,k in enumerate(("hopper","chest","furnace"))]
+        es += [mob("oak_chest_boat", 8, 9), mob("bamboo_chest_raft", 14, 9),
+               mob("mule", 19, 9, Tame=(1,1), ChestedHorse=(1,1),
+                   Items=(9,(10,[{"Slot":(1,0),"id":(8,"minecraft:gold_ingot"),"count":(3,2)}])))]
+    else:
+        if name == "wet":
+            cells[1024:2048] = [2]*1024
+        brain = (10, {"memories": (10, {"minecraft:last_slept": (10, {"value": (4, 1)})})})
+        es = [mob("villager", x, 16, Brain=brain) for x in (15,16,17)]
+        es.append(mob("zombie", 16, 19, NoAI=(1, 1)))
+    r["Entities"] = (9, (10, es))
+    r["BlockStates"] = (12, [sum(cells[i+j] << (2*j) for j in range(32))
+                             for i in range(0, len(cells), 32)])
+    return root
+
 def generate(directory):
     directory.mkdir(parents=True, exist_ok=True)
+    for name in ("dry", "wet", "eggs", "carts"):
+        write(directory/(name+".litematic"), farm_fixture(name))
     good = fixture()
     write(directory/"basic.litematic", good)
     for block, props, items in [
@@ -245,6 +283,12 @@ def test(exe, directory, bads, recipes):
     assert "container 13 21 -7 slot=0 item=minecraft:stone count=2" in out, out
     out = run("negative", 6, "--set", 0, 12, 21, -7, "redstone_block")
     assert "container 13 21 -7 slot=0 item=minecraft:stone count=2" in out
+    for name in ("dry", "wet"):
+        out = run(name, 100)
+        assert out.count("type=iron_golem") == 1, out
+    assert "block minecraft:turtle_egg" in run("eggs", 0)
+    out = run("eggs", 312)
+    assert out.count("type=zombified_piglin") == 4 and "block minecraft:turtle_egg" not in out, out
     assert "vehicle=1" in run("passengers", 3)
     assert "containers=2" in run("hopper", 1)
     assert "fluid_ticks=1" in run("fluid", 2)

@@ -194,6 +194,30 @@ enum class GridEntityKind : std::uint8_t {
   FallingBlock = 2,
   Item = 3,
   Projectile = 4,
+  Mob = 5,
+  ChestBoat = 6,
+};
+
+enum class GridMobKind {
+  Villager,
+  Zombie,
+  ZombifiedPiglin,
+  IronGolem,
+  Pig,
+  Mule
+};
+
+// Only the farm/navigation state lives here. Non-living entities only pay
+// for a null pointer, never a navigation or Brain allocation.
+struct GridMob {
+  GridMobKind kind{};
+  bool noAi = false;
+  std::int64_t lastSlept = -999999, golemUntil = 0;
+  std::vector<Pos> path;
+  std::optional<Pos> target, egg;
+  int cooldown = 0, progress = 0, tryTicks = 0;
+  std::int64_t lastRepath = 0;
+  bool delayed = false;
 };
 
 struct GridEntity;
@@ -281,6 +305,68 @@ struct GridEntity : GridRiding {
     e.setPos(pos);
     e.oldPosition = pos;
     e.deltaMovement = motion;
+    return e;
+  }
+
+  std::unique_ptr<GridMob> mob;
+
+  // The loader assigns only static IDs from this list.
+  static constexpr std::array<std::string_view, 10> chestBoats{
+      "oak_chest_boat",      "spruce_chest_boat", "birch_chest_boat",
+      "jungle_chest_boat",   "acacia_chest_boat", "dark_oak_chest_boat",
+      "mangrove_chest_boat", "cherry_chest_boat", "pale_oak_chest_boat",
+      "bamboo_chest_raft"};
+  std::uint8_t boatIndex = 0;
+
+  static GridEntity makeChestBoat(Vec3 pos, std::uint8_t index) {
+    GridEntity e;
+    e.kind = GridEntityKind::ChestBoat;
+    e.boatIndex = index;
+    e.width = 1.375;
+    e.height = .5625;
+    e.eyeHeightVal = e.height * .85;
+    e.cargo.emplace(sim::ContainerKind::Chest, 27);
+    e.setPos(pos);
+    e.oldPosition = pos;
+    return e;
+  }
+
+  bool hasMountStorage() const noexcept {
+    return mob && mob->kind == GridMobKind::Mule;
+  }
+  bool hasTransferableCargo() const noexcept {
+    return cargo && !hasMountStorage();
+  }
+
+  static GridEntity makeMob(Vec3 pos, GridMobKind type) {
+    GridEntity e;
+    e.kind = GridEntityKind::Mob;
+    e.mob = std::make_unique<GridMob>();
+    e.mob->kind = type;
+    e.width = 0.6;
+    e.height = 1.95;
+    e.eyeHeightVal = 1.74;
+    if (type == GridMobKind::Villager)
+      e.eyeHeightVal = 1.62;
+    if (type == GridMobKind::IronGolem) {
+      e.width = 1.4;
+      e.height = 2.7;
+      e.eyeHeightVal = 2.295;
+    }
+    if (type == GridMobKind::Mule) {
+      e.width = 1.3964844;
+      e.height = 1.6;
+      e.eyeHeightVal = 1.52;
+      // HorseInventoryMenu exposes saddle, body and 15 storage slots.
+      // A mule has no usable body equipment slot.
+      e.cargo.emplace(sim::ContainerKind::Chest, 17);
+    }
+    if (type == GridMobKind::Pig) {
+      e.width = e.height = 0.9;
+      e.eyeHeightVal = 0.765;
+    }
+    e.setPos(pos);
+    e.oldPosition = pos;
     return e;
   }
 
@@ -1067,6 +1153,28 @@ struct GridEntity : GridRiding {
       break;
     case GridEntityKind::Item:
       tickItem(world);
+      break;
+    case GridEntityKind::ChestBoat: {
+      // Passive hull for cargo previews. No steering, passengers' input
+      // or paddling model. Resolve movement against actual grid collisions.
+      ++tickCount;
+      const auto p=blockPosition();
+      const auto f=fluidStateOf(world.getBlock(p));
+      const bool wet=f.getType().isSame(Fluids::water());
+      if (wet) {
+        const double level=p.y+f.getOwnHeight();
+        deltaMovement.y=deltaMovement.y*.75+(level-position.y-.2)*.12;
+      } else if (!noGravity)
+        deltaMovement.y-=.04;
+      move(world,deltaMovement);
+      const double drag=onGround?.5:.9;
+      deltaMovement.x*=drag;
+      deltaMovement.z*=drag;
+      break;
+    }
+    case GridEntityKind::Mob:
+      ++tickCount;
+      world.tickProjectionMob(*this);
       break;
     case GridEntityKind::Projectile:
       world.tickProjectile(*this);

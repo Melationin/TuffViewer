@@ -40,7 +40,7 @@ LIVE_API void liveSections(const Live* sim, void* context, VisitSection visit);
 struct LiveSlot {
   Cell pos;
   uint64_t owner;
-  int index, count;
+  int index, count, entityId;
   bool disabled;
   char item[96];
 };
@@ -54,6 +54,8 @@ enum class SlotAction { Fill, AddOne, RemoveOne, Clear, Toggle };
 using VisitItem = void(*)(void*,const char* item,const char* block,int limit);
 LIVE_API void liveCatalog(void* context,VisitItem visit);
 LIVE_API bool liveIsContainer(uint32_t state);
+LIVE_API bool liveReadCargo(Live*,int entityId,LiveInventory*);
+LIVE_API bool liveFuelCart(Live*,int entityId,double x,double z,const char*,LiveError*);
 LIVE_API bool liveReadInventory(Live*,Cell,LiveInventory*);
 LIVE_API bool liveEditSlot(Live*,const LiveSlot*,SlotAction,const char*,LiveError*);
 #undef LIVE_API

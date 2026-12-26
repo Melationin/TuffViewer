@@ -21,6 +21,8 @@
 #include "tuff/simulation/entity_tracking.hpp"
 #include "tuff/simulation/fluid/fluid_flow_core.hpp"
 #include "tuff/simulation/grid_entities.hpp"
+#include "tuff/simulation/projection_navigation.hpp"
+#include "tuff/simulation/projection_golem.hpp"
 #include "tuff/simulation/litematic_chunks.hpp"
 #include <type_traits>
 #include "tuff/simulation/entity_tick_pass.hpp"
@@ -1165,7 +1167,7 @@ public:
   }
 
   void syncHopperSpace(GridEntity &entity, bool entering = false) {
-    if (!entity.cargo && !entity.isItemEntity())
+    if (!entity.hasTransferableCargo() && !entity.isItemEntity())
       return;
     auto &old = entity.lastTrackedBox;
     const auto box = entity.boundingBox();
@@ -1187,7 +1189,7 @@ public:
     const Aabb box{double(pos.x), double(pos.y), double(pos.z),
                    pos.x + 1.0,   pos.y + 1.0,   pos.z + 1.0};
     auto candidates = entitiesIn(box);
-    std::erase_if(candidates, [](GridEntity *e) { return !e->cargo; });
+    std::erase_if(candidates, [](GridEntity *e) { return !e->hasTransferableCargo(); });
     if (candidates.empty())
       return nullptr;
     // Multiple candidates require a fresh random choice on the next attempt.
@@ -1258,6 +1260,7 @@ public:
     int signal = -1;
     for (auto *cart : entitiesIn({p.x + 0.2, double(p.y), p.z + 0.2, p.x + 0.8,
                                   p.y + 0.8, p.z + 0.8})) {
+      if (!cart->isMinecart()) continue;
       if (cart->cartKind == GridCartKind::CommandBlock)
         return cart->commandResult;
       if (cart->cargo && signal < 0)
@@ -1301,6 +1304,27 @@ public:
 
   // ---- Lightweight Grid Entities (E1 EntityTickList + E3 EntitySpatialIndex)
   // ----
+  // Commands can arrive several frames after picking. Resolve the lifetime ID
+  // on the simulation thread, never a pointer or the cart's former position.
+  GridEntity *gridEntityById(int id) {
+    for (const auto &e : entities_)
+      if (e->id == id && !e->removed)
+        return e.get();
+    return nullptr;
+  }
+
+  bool setCargoItem(int id, int slot, const ItemStack &stack) {
+    auto *e = gridEntityById(id);
+    if (!e || !e->cargo || slot < 0 || slot >= e->cargo->size())
+      return false;
+    if (e->hasMountStorage() && (slot == 1 || (slot == 0 && !stack.empty() &&
+        (!stack.is(Items::SADDLE) || stack.count != 1))))
+      return false;
+    e->cargo->setItem(slot, stack);
+    syncHopperSpace(*e);
+    return true;
+  }
+
   GridEntity *addGridEntity(GridEntity entity) {
     auto ptr = std::make_unique<GridEntity>(std::move(entity));
     ptr->id = nextEntityId_++;
@@ -1309,6 +1333,8 @@ public:
     GridEntity *raw = ptr.get();
     entities_.push_back(std::move(ptr));
     activeEntities_.add(raw->id, raw);
+    if (raw->mob)
+      navigatingMobs_.push_back(raw);
     // Unconfigured columns already default to Ticking.
     entitySpatial_.addEntity(*raw, entitySectionKey(raw->position));
     syncHopperSpace(*raw, true);
@@ -1973,6 +1999,13 @@ public:
     bool entityDrops = true;
   } rules;
   GridRandom random;
+  bool mobGriefing = true;
+
+  void tickProjectionMob(GridEntity &e) {
+    if (!e.mob->noAi && e.mob->kind == GridMobKind::Villager)
+      ProjectionGolem::tick(*this, e);
+    ProjectionNavigation::tick(*this, e);
+  }
   std::optional<Direction> pistonNoClip;
   std::function<void(const BlockEvent &)> blockEventAcceptedObserver;
   bool traceUpdates = false;
@@ -2039,6 +2072,7 @@ private:
 
   struct MutationHooks {
     ProjectionWorld &world;
+    mutable BlockState previous{};
 
     std::optional<BlockState> writeBlockState(Pos pos,
                                               const BlockState &state) const {
@@ -2056,6 +2090,7 @@ private:
       if (old == state) {
         return std::nullopt;
       }
+      previous = old;
       const bool retain =
           old.sameBlock(state) &&
           old.getView("facing") == state.getView("facing") &&
@@ -2151,7 +2186,14 @@ private:
       }
     }
 
-    void notifyBlockChanged(Pos, const BlockState &, int) const {}
+    void notifyBlockChanged(Pos pos, const BlockState &state, int) const {
+      if (world.navigatingMobs_.empty() ||
+          collisionShape(previous) == collisionShape(state))
+        return;
+      for (auto *e : world.navigatingMobs_)
+        if (!e->removed && !e->mob->noAi && e->mob->target)
+          ProjectionNavigation::changed(world, *e, pos);
+    }
 
     void updateNeighborsAt(Pos pos, const Block &block) const {
       world.updateNeighborsAt(pos, BlockRef(block));
@@ -2406,11 +2448,12 @@ private:
       if (ptr->removed) {
         ptr->unRide();
         activeEntities_.remove(ptr->id);
-        if (ptr->cargo || ptr->isItemEntity())
+        if (ptr->hasTransferableCargo() || ptr->isItemEntity())
           notifyHopperSpace(ptr->lastTrackedBox, ptr->cargo.has_value());
         detachEntitySpatial(*ptr);
       }
     }
+    std::erase_if(navigatingMobs_, [](const auto *e) { return e->removed; });
     std::erase_if(entities_, [](const auto &e) { return e->removed; });
     hasRemovedEntities_ = false;
   }
@@ -2570,6 +2613,7 @@ private:
   PosMap<std::shared_ptr<GridPistonEntity>> pistonEntities_;
   GridBlockEntityTickerManager blockEntityTickers_;
   int nextEntityId_ = 1;
+  std::vector<GridEntity *> navigatingMobs_;
   bool hasRemovedEntities_ = false;
   std::vector<std::unique_ptr<GridEntity>> entities_;
   EntityTickListOf<GridEntity> activeEntities_;

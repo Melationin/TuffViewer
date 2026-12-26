@@ -31,6 +31,57 @@ int wmain(int argc,wchar_t** argv) try {
     src.schematicPath=std::filesystem::absolute(argv[1])/name;
     return src;
   };
+  {
+    using namespace std::chrono_literals;
+    LiveSession carts(path(L"carts.litematic"),{0,63,0},0);
+    std::unique_ptr<Projection> scene;
+    carts.refresh(src,scene);
+    Camera cam{};
+    cam.pose.x=3.5; cam.pose.y=64.35; cam.pose.z=4.5;
+    cam.pose.pitch=cam.pose.yaw=0;
+    Sight ray(cam,960,600);
+    const auto* hit=ray.aimVehicle(carts.view(),carts.entities());
+    check(hit && hit->id==1 && !ray.pickVehicle(carts.entities(),1),"nearest unobstructed cart");
+    carts.set({4,64,4},"stone");
+    carts.refresh(src,scene);
+    check(!ray.aimVehicle(carts.view(),carts.entities()),"solid wall hides carts");
+    carts.set({4,64,4},"air");
+    carts.refresh(src,scene);
+    carts.startWorker();
+    auto wait=[&](uint64_t command) {
+      const auto deadline=std::chrono::steady_clock::now()+5s;
+      while(carts.ack<command) {
+        check(std::chrono::steady_clock::now()<deadline,"cart worker timeout");
+        carts.refresh(src,scene);
+        std::this_thread::sleep_for(1ms);
+      }
+    };
+    for(int id:{1,2,4,5,6}) {
+      Cell cell{id==1?5:8,64,4};
+      wait(carts.watch(cell,true,id));
+      const auto* slots=carts.contents(cell);
+      int size=id==1?5:id==6?17:27;
+      if(id==6) check(slots && slots->slots[1].disabled && slots->slots[2].count==2,"mule cargo offset");
+      check(slots && slots->size==size,"open cart by ID");
+      auto original=slots->slots[size-1];
+      wait(carts.edit(original,SlotAction::AddOne,"stone"));
+      slots=carts.contents(cell);
+      check(slots && slots->slots[size-1].count==1,"edit last cart slot");
+      wait(carts.edit(original,SlotAction::Clear,""));
+      check(!carts.slotMessage.empty(),"reject stale cart snapshot");
+      wait(carts.watch(cell,false));
+      wait(carts.watch(cell,true,id));
+      check(carts.contents(cell) && carts.contents(cell)->slots[size-1].count==1,"cart contents persist");
+      wait(carts.watch(cell,false));
+    }
+    carts.creative.pick("coal");
+    wait(carts.fuel(3,9.5,4.5));
+    wait(carts.step(10));
+    auto& entities=carts.entities();
+    auto engine=std::find_if(entities.begin(),entities.end(),[](auto& e){return e.id==3;});
+    check(engine!=entities.end() && engine->x>11.5,"furnace cart moves after fuelling");
+    std::cout<<"cart ray, worker, 5/27/17 slots, stale edits and fuel passed\n";
+  }
   const Cell origin{-4,63,-4};
   std::string notice;
   LiveSession sim(path(L"basic.litematic"),origin,0,&notice);

@@ -3,7 +3,7 @@
 // rideable/chest/hopper/TNT/furnace minecarts, passengers, block and fluid
 // ticks.
 // TODO: components/loot tables, moving pistons,
-// entities other than minecarts, custom components, unsupported block-entity
+// other entities and mob behaviors, custom components, unsupported block-entity
 // fields and DataFixer. Reject instead of discarding. ProjectionWorld itself
 // remains a subset of vanilla; the importer is not a save loader, and cannot
 // validate equivalence of every registered block behavior.
@@ -120,12 +120,12 @@ BlockState namedBlock(const std::string &name) {
   t.put("Name", Tag::makeString(name));
   return block(t);
 }
-void inventory(const Tag &tag, sim::ContainerInventory &inv) {
+void inventory(const Tag &tag, sim::ContainerInventory &inv, int offset = 0) {
   std::set<int> slots;
   for (const auto &entry : list(tag, "Items")) {
     fields(entry, {"Slot", "id", "count"});
     const int slot =
-        bounded(integer(entry, "Slot"), 0, inv.size() - 1, "inventory Slot");
+        bounded(integer(entry, "Slot"), 0, inv.size() - offset - 1, "inventory Slot") + offset;
     if (!slots.insert(slot).second)
       fail("duplicate inventory Slot");
     const auto id = canonical(required(entry, "id", 8).asString());
@@ -373,42 +373,76 @@ void Import::installData(const Region &r) {
       fields(be, {"id", "x", "y", "z", "Items"});
     }
   }
-  auto addCart = [&](auto &&self, const Tag &tag, GridEntity *vehicle,
-                     int depth) -> void {
+  auto addEntity = [&](auto &&self, const Tag &tag, GridEntity *vehicle,
+                       int depth) -> void {
     if (depth > 64)
       fail("passenger nesting limit exceeded");
-    fields(tag, {"id",
-                 "Pos",
-                 "Motion",
-                 "Items",
-                 "Enabled",
-                 "fuse",
-                 "Fuel",
-                 "PushX",
-                 "PushZ",
-                 "explosion_power",
-                 "explosion_speed_factor",
-                 "Passengers",
-                 "Rotation",
-                 "FlippedRotation",
-                 "HasTicked",
-                 "UUID",
-                 "OnGround",
-                 "Air",
-                 "Fire",
-                 "FallDistance",
-                 "PortalCooldown",
-                 "Invulnerable",
-                 "NoGravity",
-                 "fall_distance",
-                 "air",
-                 "fire",
-                 "on_ground",
-                 "portal_cooldown",
-                 "invulnerable"});
     const auto id = canonical(required(tag, "id", 8).asString());
-    GridCartKind kind;
-    if (id == "minecraft:minecart")
+    std::optional<GridMobKind> mob;
+    if (id == "minecraft:villager")
+      mob = GridMobKind::Villager;
+    else if (id == "minecraft:zombie")
+      mob = GridMobKind::Zombie;
+    else if (id == "minecraft:zombified_piglin")
+      mob = GridMobKind::ZombifiedPiglin;
+    else if (id == "minecraft:iron_golem")
+      mob = GridMobKind::IronGolem;
+    else if (id == "minecraft:pig")
+      mob = GridMobKind::Pig;
+    else if (id == "minecraft:mule" && tag.get("Tame") &&
+             integer(tag, "Tame") && tag.get("ChestedHorse") &&
+             integer(tag, "ChestedHorse"))
+      mob = GridMobKind::Mule;
+    const auto &boats = GridEntity::chestBoats;
+    const auto boat = id.starts_with("minecraft:")
+        ? std::find(boats.begin(), boats.end(), std::string_view(id).substr(10))
+        : boats.end();
+    const bool isBoat = boat != boats.end();
+    if (!mob)
+      fields(tag, {"id",
+                   "Pos",
+                   "Motion",
+                   "Items",
+                   "Enabled",
+                   "fuse",
+                   "Fuel",
+                   "PushX",
+                   "PushZ",
+                   "explosion_power",
+                   "explosion_speed_factor",
+                   "Passengers",
+                   "Rotation",
+                   "FlippedRotation",
+                   "HasTicked",
+                   "UUID",
+                   "OnGround",
+                   "Air",
+                   "Fire",
+                   "FallDistance",
+                   "PortalCooldown",
+                   "Invulnerable",
+                   "NoGravity",
+                   "fall_distance",
+                   "air",
+                   "fire",
+                   "on_ground",
+                   "portal_cooldown",
+                   "invulnerable"});
+    GridCartKind kind = GridCartKind::Rideable;
+    if (isBoat) {
+      if (tag.get("Fuel") || tag.get("Enabled") || tag.get("fuse"))
+        fail("minecart fields on a chest boat");
+    } else if (mob) {
+      if ((tag.get("IsBaby") && integer(tag, "IsBaby")) ||
+          (tag.get("Age") && integer(tag, "Age") < 0))
+        fail("baby mobs are not supported in projection simulation");
+      // This host imports the farm-relevant adult state, not a living
+      // entity save. Never interpret carried items as a cart inventory.
+      for (auto key : {"Inventory", "Items"})
+        if (!list(tag, key).empty() &&
+            !(mob == GridMobKind::Mule && std::string_view(key) == "Items"))
+          fail("unsupported mob inventory");
+    } else if (id == "minecraft:minecart")
       kind = GridCartKind::Rideable;
     else if (id == "minecraft:chest_minecart")
       kind = GridCartKind::Chest;
@@ -431,7 +465,32 @@ void Import::installData(const Region &r) {
           position.z < origin.z || position.z >= origin.z + size.z)
         fail("entity outside region");
     }
-    auto e = GridEntity::makeMinecart(position, kind);
+    auto e =
+        isBoat ? GridEntity::makeChestBoat(
+                     position, static_cast<std::uint8_t>(boat - boats.begin()))
+        : mob ? GridEntity::makeMob(position, *mob)
+              : GridEntity::makeMinecart(position, kind);
+    if (mob) {
+      if (tag.get("NoAI"))
+        e.mob->noAi = bounded(integer(tag, "NoAI"), 0, 1, "NoAI");
+      const auto *brain = tag.get("Brain");
+      const auto *mem =
+          brain && brain->isCompound() ? brain->get("memories") : nullptr;
+      if (mem && mem->isCompound()) {
+        if (const auto *sleep = mem->get("minecraft:last_slept")) {
+          // Schematic positions have no source level game clock. A future
+          // timestamp means recently slept, not infinite eligibility.
+          auto t = integer(*sleep, "value");
+          e.mob->lastSlept =
+              std::clamp<std::int64_t>(t, -24000, world->gameTime());
+        }
+        if (const auto *seen = mem->get("minecraft:golem_detected_recently"))
+          e.mob->golemUntil =
+              seen->get("ttl")
+                  ? std::clamp<std::int64_t>(integer(*seen, "ttl"), 0, 600)
+                  : 599;
+      }
+    }
     auto real = [](const Tag &v) {
       if (!(v.isFloat() || v.isDouble()) || !std::isfinite(v.asReal()) ||
           std::abs(v.asReal()) > 10000)
@@ -439,7 +498,8 @@ void Import::installData(const Region &r) {
       return v.asReal();
     };
     if (tag.get("FlippedRotation"))
-      e.flipped = bounded(integer(tag, "FlippedRotation"), 0, 1, "FlippedRotation");
+      e.flipped =
+          bounded(integer(tag, "FlippedRotation"), 0, 1, "FlippedRotation");
     // Legacy minecart motion has no separate first-tick interpolation.
     if (tag.get("HasTicked"))
       bounded(integer(tag, "HasTicked"), 0, 1, "HasTicked");
@@ -451,7 +511,7 @@ void Import::installData(const Region &r) {
       e.pitch = static_cast<float>(real(angles[1]));
     }
     for (auto key : {"Invulnerable", "invulnerable", "Fire", "fire"})
-      if (tag.get(key) && integer(tag, key) > 0)
+      if (!mob && tag.get(key) && integer(tag, key) > 0)
         fail("invulnerable or burning cart unsupported");
     if (tag.get("NoGravity"))
       e.noGravity = bounded(integer(tag, "NoGravity"), 0, 1, "NoGravity");
@@ -494,7 +554,20 @@ void Import::installData(const Region &r) {
           std::abs(e.deltaMovement.z) > 4)
         fail("cart Motion exceeds supported +/-4");
     }
-    if (tag.get("Items")) {
+    if (e.hasMountStorage()) {
+      inventory(tag, *e.cargo, 2);
+      if (const auto *equipment = tag.get("equipment")) {
+        fields(*equipment, {"saddle"});
+        if (const auto *saddle = equipment->get("saddle")) {
+          fields(*saddle, {"id", "count"});
+          if (canonical(required(*saddle, "id", 8).asString()) !=
+                  "minecraft:saddle" ||
+              (saddle->get("count") && integer(*saddle, "count") != 1))
+            fail("invalid saddle");
+          e.cargo->restoreLoadedItem(0, ItemStack(Items::SADDLE, 1));
+        }
+      }
+    } else if (!mob && tag.get("Items")) {
       if (!e.cargo)
         fail("Items on non-container cart");
       inventory(tag, *e.cargo);
@@ -506,7 +579,7 @@ void Import::installData(const Region &r) {
       self(self, child, added, depth + 1);
   };
   for (const auto &tag : list(region, "Entities"))
-    addCart(addCart, tag, nullptr, 0);
+    addEntity(addEntity, tag, nullptr, 0);
   for (const auto &tag : list(region, "PendingBlockTicks")) {
     fields(tag, {"x", "y", "z", "Block", "Time", "Priority", "SubTick"});
     auto posTag = Tag::makeCompound();

@@ -67,8 +67,8 @@ struct LiveCapture {
 // Acknowledging a frame wakes the publisher even if the world is paused.
 class LiveWorker {
   using Clock=std::chrono::steady_clock;
-  enum class Op { Rate, Step, Write, Use, Biome, Inspect, Slot };
-  struct Command {Op op; int value; Cell pos; std::string state; uint64_t serial; LiveSlot slot{};};
+  enum class Op { Rate, Step, Write, Use, Biome, Inspect, Slot, Fuel };
+  struct Command {Op op; int value; Cell pos; std::string state; uint64_t serial; LiveSlot slot{}; double x=0,z=0;};
   Live* world;
   LiveCapture capture;
   // One UI producer, one simulation consumer. The consumer retires the
@@ -86,9 +86,9 @@ class LiveWorker {
   std::exception_ptr failure;
   std::thread thread;
 
-  uint64_t push(Op op,int value=0,Cell pos={},std::string state={},LiveSlot slot={}) {
+  uint64_t push(Op op,int value=0,Cell pos={},std::string state={},LiveSlot slot={},double x=0,double z=0) {
     if(failed.load()) return submitted;
-    auto* node=new Node{{op,value,pos,std::move(state),++submitted,slot}};
+    auto* node=new Node{{op,value,pos,std::move(state),++submitted,slot,x,z}};
     tail->next.store(node,std::memory_order_release);
     tail=node;
     wake.release();
@@ -104,6 +104,7 @@ class LiveWorker {
     int rate=0;
     auto due=Clock::now();
     bool changed=false,watching=false;
+    int cart=0;
     uint64_t serial=0;
     double cost=0;
     std::string error,slotMessage;
@@ -113,7 +114,8 @@ class LiveWorker {
         output=capture.capture(world,cursor,false);
         if(watching) {
           auto snapshot=std::make_unique<LiveInventory>();
-          if(liveReadInventory(world,cursor,snapshot.get())) output.inventory=std::move(snapshot);
+          if(cart?liveReadCargo(world,cart,snapshot.get()):liveReadInventory(world,cursor,snapshot.get()))
+            output.inventory=std::move(snapshot);
         }
         output.ack=serial;
         output.mspt=cost;
@@ -144,7 +146,8 @@ class LiveWorker {
             liveSet(world,cmd.pos,cmd.op==Op::Use?nullptr:cmd.state.c_str(),&e);
             break;
           case Op::Biome: liveHumidity(world,cmd.value); break;
-          case Op::Inspect: cursor=cmd.pos; watching=cmd.value!=0; break;
+          case Op::Inspect: cursor=cmd.pos; watching=cmd.value!=0; cart=cmd.slot.entityId; break;
+          case Op::Fuel: liveFuelCart(world,cmd.value,cmd.x,cmd.z,cmd.state.c_str(),&e); break;
           case Op::Slot:
             if(!liveEditSlot(world,&cmd.slot,SlotAction(cmd.value),cmd.state.c_str(),&e)) {
               slotMessage=e.text;
@@ -191,7 +194,13 @@ public:
   uint64_t step(int n){return push(Op::Step,n);}
   uint64_t set(Cell p,const char* s){return push(s?Op::Write:Op::Use,0,p,s?s:"");}
   uint64_t humidity(bool humid){return push(Op::Biome,humid);}
-  uint64_t inspect(Cell p,bool watch=false){return push(Op::Inspect,watch,p);}
+  uint64_t inspect(Cell p,bool watch=false,int cart=0) {
+    LiveSlot target{};target.entityId=cart;
+    return push(Op::Inspect,watch,p,{},target);
+  }
+  uint64_t fuel(int cart,double x,double z,const std::string& item) {
+    return push(Op::Fuel,cart,{},item,{},x,z);
+  }
   uint64_t edit(const LiveSlot& slot,SlotAction action,const std::string& id) {
     return push(Op::Slot,int(action),slot.pos,id,slot);
   }

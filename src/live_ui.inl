@@ -93,7 +93,20 @@ void labClick(int w,int h) {
                    ImGui::IsMouseClicked(ImGuiMouseButton_Right)?1:
                    ImGui::IsMouseClicked(ImGuiMouseButton_Middle)?2:-1;
   if(button<0) return;
-  auto hit=Sight(camera,w,h).aim(sim->view());
+  Sight sight(camera,w,h);
+  auto hit=sight.aim(sim->view());
+  if(button==1) {
+    if(auto* e=sight.aimVehicle(sim->view(),sim->entities())) {
+      std::string_view type=e->type;
+      if(type=="hopper_minecart" || type=="chest_minecart" || type=="mule" ||
+         type.ends_with("_chest_boat") || type=="bamboo_chest_raft") {
+        cursor[0]=int(std::floor(e->x));cursor[1]=int(std::floor(e->y));cursor[2]=int(std::floor(e->z));
+        openInventory(Cell{cursor[0],cursor[1],cursor[2]},e->id);
+        return;
+      }
+      if(type=="furnace_minecart") {sim->fuel(e->id,sight.eye[0],sight.eye[2]);return;}
+    }
+  }
   if(!hit) return;
   auto [action,p]=targetBlock(sim->view(),*hit,button,ImGui::GetIO().KeyShift);
   if(action==BlockAction::Place && p==hit->block) return;

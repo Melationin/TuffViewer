@@ -143,6 +143,20 @@ int liveEntities(const Live* sim,LiveEntity* dst,int capacity) {
     const char* type="";
     const char* label=nullptr;
     switch(e->kind) {
+      case GridEntityKind::ChestBoat:
+        type=GridEntity::chestBoats[e->boatIndex].data();
+        m.yaw=e->yaw;label="运输船";break;
+      case GridEntityKind::Mob:
+        m.yaw=e->yaw;
+        switch(e->mob->kind) {
+          case GridMobKind::Villager: type="villager";label="村民";break;
+          case GridMobKind::Zombie: type="zombie";label="僵尸";break;
+          case GridMobKind::ZombifiedPiglin: type="zombified_piglin";label="僵尸猪灵";break;
+          case GridMobKind::IronGolem: type="iron_golem";label="铁傀儡";break;
+          case GridMobKind::Mule: type="mule";label="骡子";break;
+          case GridMobKind::Pig: type="pig";label="猪";break;
+        }
+        break;
       case GridEntityKind::Minecart:
         m.yaw=e->yaw; m.pitch=e->pitch;
         label="矿车";
@@ -221,6 +235,39 @@ bool liveIsContainer(uint32_t state) {
   return sim::containerKindFromBlockState(BlockState::fromId(state))!=sim::ContainerKind::Unknown;
 }
 
+bool liveReadCargo(Live* handle,int id,LiveInventory* out) {
+  auto* e=handle->world().gridEntityById(id);
+  if(!e || !e->cargo) return false;
+  *out={};
+  std::snprintf(out->block,sizeof out->block,"%s",
+      e->kind==GridEntityKind::ChestBoat?GridEntity::chestBoats[e->boatIndex].data():
+      e->hasMountStorage()?"mule":
+      e->cartKind==GridCartKind::Hopper?"hopper_minecart":"chest_minecart");
+  out->size=e->cargo->size();
+  out->columns=e->hasMountStorage()?5:std::min(9,out->size);
+  for(int i=0;i<out->size;++i) {
+    auto& slot=out->slots[i];
+    slot.entityId=id;
+    slot.disabled=e->hasMountStorage() && i==1;
+    slot.index=i;
+    const auto& stack=e->cargo->getItem(i);
+    if(!stack.empty()) {
+      slot.count=stack.count;
+      std::snprintf(slot.item,sizeof slot.item,"%s",shortId(stack.id()).c_str());
+    }
+  }
+  return true;
+}
+
+bool liveFuelCart(Live* handle,int id,double x,double z,const char* item,LiveError* error) {
+  return guard(error,[&] {
+    auto* e=handle->world().gridEntityById(id);
+    auto* fuel=item?itemByName(item):nullptr;
+    if(!e || !fuel || !e->addFuel({x,0,z},*fuel))
+      throw std::runtime_error("无法加煤，请检查燃料或矿车状态");
+  });
+}
+
 bool liveReadInventory(Live* handle,Cell cell,LiveInventory* out) {
   auto& w=handle->world();
   const Pos pos{cell.x,cell.y,cell.z};
@@ -262,16 +309,19 @@ bool liveEditSlot(Live* handle,const LiveSlot* seen,SlotAction action,const char
   return guard(error,[&] {
     auto& w=handle->world();
     Pos p{seen->pos.x,seen->pos.y,seen->pos.z};
-    auto* c=w.containerAt(p);
+    auto* c=seen->entityId?nullptr:w.containerAt(p);
+    auto* e=seen->entityId?w.gridEntityById(seen->entityId):nullptr;
+    auto* inv=e && e->cargo?&*e->cargo:
+        c && seen->owner && c->inspectionId==seen->owner?&c->inv:nullptr;
     const int i=seen->index;
-    if(!c || !seen->owner || c->inspectionId!=seen->owner || i<0 || i>=c->inv.size())
+    if(!inv || i<0 || i>=inv->size())
       throw std::runtime_error("容器已被替换");
-    auto stack=c->inv.getItem(i);
-    if(c->inv.isSlotDisabled(i)!=seen->disabled || seen->count!=(stack.empty()?0:stack.count)
+    auto stack=inv->getItem(i);
+    if((inv->isSlotDisabled(i) || (e && e->hasMountStorage() && i==1))!=seen->disabled || seen->count!=(stack.empty()?0:stack.count)
        || (!stack.empty() && shortId(stack.id())!=seen->item))
       throw std::runtime_error("槽位已变化，请重试");
     if(action==SlotAction::Toggle) {
-      if(!w.setCrafterSlotState(p,i,seen->disabled)) throw std::runtime_error("只能切换合成器的空槽位");
+      if(e || !w.setCrafterSlotState(p,i,seen->disabled)) throw std::runtime_error("只能切换合成器的空槽位");
       return;
     }
     if(seen->disabled) throw std::runtime_error("此槽位已禁用");
@@ -284,12 +334,12 @@ bool liveEditSlot(Live* handle,const LiveSlot* seen,SlotAction action,const char
       auto added=itemStack(item,1);
       if(!stack.empty() && !stack.isSameItemSameComponents(added))
         throw std::runtime_error("请先清空槽位或选择同种物品");
-      if(!c->inv.canPlaceItem(i,added)) throw std::runtime_error("此槽位不能放入该物品");
-      const int limit=c->inv.maxStackSize(added);
+      if(!inv->canPlaceItem(i,added)) throw std::runtime_error("此槽位不能放入该物品");
+      const int limit=inv->maxStackSize(added);
       if(stack.count>=limit) return;
       added.count=action==SlotAction::Fill?limit:stack.count+1;
       stack=std::move(added);
     }
-    if(!w.setContainerItem(p,i,stack)) throw std::runtime_error("写入失败");
+    if(!(e?w.setCargoItem(e->id,i,stack):w.setContainerItem(p,i,stack))) throw std::runtime_error("写入失败");
   });
 }

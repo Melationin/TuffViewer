@@ -17,7 +17,7 @@ void pickItem(const std::string& id) {
   sim->creative.pick(id);
   chooseSlot(sim->creative.selected);
 }
-void openInventory(std::optional<Cell> target={}) {
+void openInventory(std::optional<Cell> target={},int cart=0) {
   if(!sim || menu.visible || waiting.valid()) return;
   menu.visible=menu.opening=true;
   menu.creative=!target;
@@ -27,7 +27,7 @@ void openInventory(std::optional<Cell> target={}) {
   liveMessage.clear();
   sim->slotMessage.clear();
   input.unlock();
-  if(target) menu.watch=sim->watch(*target,true);
+  if(target) menu.watch=sim->watch(*target,true,cart);
 }
 void inventoryKeys() {
   if(!sim || waiting.valid() || !input.focused || ImGui::GetIO().WantTextInput) return;

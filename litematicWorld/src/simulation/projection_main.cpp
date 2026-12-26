@@ -195,6 +195,10 @@ int run(int argc, char **argv) {
               << " vehicle=" << (ptr->getVehicle() ? ptr->getVehicle()->id : 0)
               << " pos=" << ptr->position.x << "," << ptr->position.y << ","
               << ptr->position.z << "\n";
+    if (ptr->mob) {
+      static constexpr const char *names[]{"villager", "zombie", "zombified_piglin", "iron_golem", "pig", "mule"};
+      std::cout << "mob id=" << ptr->id << " type=" << names[static_cast<int>(ptr->mob->kind)] << "\n";
+    }
     if (ptr->cargo)
       printItems("cart", ptr->blockPosition(), *ptr->cargo);
     if (!ptr->itemStack.empty())

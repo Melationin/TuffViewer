@@ -96,7 +96,8 @@ void buildAtlasFromLayers(const std::vector<std::vector<uint8_t>>& layerBaseRgba
                           uint32_t targetTileSize = 16);
 
 void loadZhCnBlockNames(const JarArchive& jar,
-                        std::unordered_map<std::string, std::string>& outNames);
+                        std::unordered_map<std::string, std::string>& outNames,
+                        bool includeItems = false);
 bool exportMaterialListCsv(const std::filesystem::path& path,
                            const std::vector<MaterialEntry>& materials);
 

@@ -24,6 +24,11 @@ class Display {
   ComPtr<ID3D11Texture2D> texture;
   ComPtr<ID3D11ShaderResourceView> image;
   ComPtr<ID3D11ShaderResourceView> logo;
+#ifdef TUFF_LIVE
+  struct Sprite { ComPtr<ID3D11ShaderResourceView> image; bool cube=false; };
+  std::unordered_map<std::string,Sprite> sprites;
+  std::filesystem::path spriteSource;
+#endif
   UINT width = 0, height = 0, texWidth = 0, texHeight = 0;
   HWND window;
   bool attached = false, lost = false;
@@ -40,6 +45,9 @@ class Display {
   bool createDevice(D3D_DRIVER_TYPE type) {
     target.Reset();
     logo.Reset();
+#ifdef TUFF_LIVE
+    sprites.clear();
+#endif
     image.Reset();
     texture.Reset();
     if (context) context->ClearState();
@@ -150,6 +158,70 @@ class Display {
 
  public:
   ImTextureID preview() const { return reinterpret_cast<ImTextureID>(image.Get()); }
+#ifdef TUFF_LIVE
+  // The selected client archive also supplies inventory artwork. Decode only
+  // the visible cells and release all cached SRVs on a D3D device reset.
+  ImTextureID inventoryIcon(const tuff::vkc::JarArchive& jar,const std::string& id,bool& cube) {
+    if(spriteSource!=jar.jarPath()) {sprites.clear();spriteSource=jar.jarPath();}
+    auto [it,fresh]=sprites.try_emplace(id);
+    auto& icon=it->second;
+    if(fresh) {
+      std::vector<uint8_t> bytes,rgba;
+      auto read=[&](const std::string& path) {
+        return jar.readEntry("assets/minecraft/textures/"+path+".png",bytes) &&
+          tuff::vkc::decodePngToRgba(bytes.data(),bytes.size(),true,32,32,rgba);
+      };
+      auto load=[&] {
+        if(read("item/"+id)) return true;
+        icon.cube=true;
+        if(id=="chest" || id=="trapped_chest" || id=="ender_chest") {
+          icon.cube=false;
+          std::string name=id=="chest"?"normal":id=="trapped_chest"?"trapped":"ender";
+          if(!read("entity/chest/"+name)) return false;
+          auto sheet=rgba;
+          for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+            int u=7+x*7/32,v=y<12?7+y*2/12:17+(y-12)*5/20;
+            std::copy_n(&sheet[(v*32+u)*4],4,&rgba[(y*32+x)*4]);
+            if(x>=14 && x<=17 && y>=9 && y<=16)
+              std::fill_n(&rgba[(y*32+x)*4],4,230);
+          }
+          return true;
+        }
+        std::string base=id;
+        if(id=="sticky_piston") base="piston_top_sticky";
+        if(id=="piston") base="piston_top";
+        if(id=="grass_block") base="grass_block_side";
+        if(id=="repeater" || id=="comparator" || id=="lever" || id.ends_with("rail")) icon.cube=false;
+        if(id.ends_with("_button")) base.resize(id.size()-7);
+        for(auto suffix:{"","_front","_front_horizontal","_side","_top","_planks"})
+          if(read("block/"+base+suffix)) return true;
+        for(std::string suffix:{"_stairs","_slab","_wall","_fence_gate","_fence","_pressure_plate"}) {
+          if(!base.ends_with(suffix)) continue;
+          auto material=base.substr(0,base.size()-suffix.size());
+          for(auto ending:{"","s","_planks"}) if(read("block/"+material+ending)) return true;
+        }
+        return false;
+      };
+      if(load()) {
+        // The 4x4 pack averages coverage; restore the item silhouette.
+        if(!icon.cube) for(size_t i=3;i<rgba.size();i+=4)
+          rgba[i]=uint8_t(std::min(255,int(rgba[i])*3));
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=desc.Height=32;
+        desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+        desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.Usage=D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA data{rgba.data(),128,0};
+        ComPtr<ID3D11Texture2D> texture;
+        if(SUCCEEDED(device->CreateTexture2D(&desc,&data,&texture)))
+          device->CreateShaderResourceView(texture.Get(),nullptr,&icon.image);
+      }
+    }
+    cube=icon.cube;
+    return reinterpret_cast<ImTextureID>(icon.image.Get());
+  }
+#endif
   ImTextureID appIcon() const { return reinterpret_cast<ImTextureID>(logo.Get()); }
 
   bool begin() {

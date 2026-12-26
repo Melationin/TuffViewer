@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <imm.h>
 #include <dwmapi.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -552,7 +553,14 @@ struct Viewer : ProjectionSession {
       }
     }
     const bool resized = w != lastWidth || h != lastHeight;
-    const bool controls = !popup && input.focused && !ImGui::GetIO().WantTextInput &&
+#ifdef TUFF_LIVE
+    if(lab && (!popup || menu.visible)) inventoryKeys();
+#endif
+    const bool controls = !popup &&
+#ifdef TUFF_LIVE
+                          !menu.visible &&
+#endif
+                          input.focused && !ImGui::GetIO().WantTextInput &&
                           !(settingsOpen && ImGui::IsAnyItemActive());
     const bool fit = frameRequested || (!input.minimal && controls && ImGui::IsKeyPressed(ImGuiKey_F, false));
     frameRequested = false;
@@ -576,7 +584,7 @@ struct Viewer : ProjectionSession {
       if (!fit && controls && input.locked) labClick(w,h);
       if(sim && !waiting.valid()) {
         try {
-          sim->runAt(running && !popup && input.focused ? rate : 0);
+          sim->runAt(running && (!popup || menu.visible) && input.focused ? rate : 0);
           if(sim->refresh(scene->source,scene)) dirty=true;
         } catch(const DeviceLost& e) {restoreGpu(e.what());return;}
           catch(const std::exception& e) {
@@ -1203,7 +1211,7 @@ struct Viewer : ProjectionSession {
         if(lab && viewWidth<w) {
           drawLab(viewWidth,top,bottom-top,w-viewWidth);
           const char* hints=input.locked
-            ? (w>880*s ? "左键  破坏    右键  使用 / 放置    中键  吸取    滚轮  调速    Esc  释放鼠标"
+            ? (w>880*s ? "左键 破坏    右键 打开 / 放置    E 背包    1–9 快捷栏    滚轮 调速    Esc 释放"
                        : "左键破坏   右键使用 / 放置   Esc 释放")
             : "左键进入漫游    WASD / 方向键移动    滚轮调速";
           label(16*s,(bottom+h)/2,muted,hints);
@@ -1220,7 +1228,7 @@ struct Viewer : ProjectionSession {
           if (settingsOpen) settingsOpen = false;
 #ifdef TUFF_LIVE
           else if (lab) {
-            if (sim) input.lock(int(viewWidth/2));
+            if (sim && !menu.visible) input.lock(int(viewWidth/2));
           }
 #endif
           else input.lock();
@@ -1366,6 +1374,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) try {
   app.open(path);
   // Build the font atlas and submit the first frame before revealing the window.
   bool shown = false;
+#ifdef TUFF_LIVE
+  HIMC savedIme=nullptr;
+#endif
   for (;;) {
     MSG msg;
     while (PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
@@ -1385,6 +1396,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) try {
       continue;
     }
     app.ui();
+#ifdef TUFF_LIVE
+    // Keep the IME for text fields, but let movement and inventory keys
+    // reach this window even with a Chinese input method active.
+    if(app.lab && !ImGui::GetIO().WantTextInput) {
+      if(!savedIme) savedIme=ImmAssociateContext(window,nullptr);
+    } else if(savedIme) ImmAssociateContext(window,std::exchange(savedIme,nullptr));
+#endif
     if (display.present(shown && app.vsync) && !shown) {
       ShowWindow(window,show);
       shown = true;

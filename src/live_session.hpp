@@ -1,5 +1,6 @@
 #pragma once
 #include "live_api.hpp"
+#include "live_items.hpp"
 #include "live_models.hpp"
 #include "live_grid.hpp"
 #include "viewer_scene.hpp"
@@ -92,13 +93,15 @@ struct Sight {
   }
 };
 
-enum class BlockAction { Break, Use, Place, Pick };
+enum class BlockAction { Break, Use, Place, Pick, Open };
 struct BlockTarget { BlockAction action; Cell pos; };
 
 template<class View> BlockTarget targetBlock(View* sim, LiveHit hit, int button, bool sneak) {
   if(button==0) return {BlockAction::Break,hit.block};
   if(button==2) return {BlockAction::Pick,hit.block};
-  std::string_view name=liveState(sim,liveAt(sim,hit.block));
+  auto id=liveAt(sim,hit.block);
+  if(!sneak && liveIsContainer(id)) return {BlockAction::Open,hit.block};
+  std::string_view name=liveState(sim,id);
   auto block=name.substr(0,name.find('['));
   if(!sneak && (block=="lever" || block=="note_block" ||
                 block.ends_with("_fence_gate") || block.ends_with("_button")))
@@ -142,6 +145,7 @@ class LiveSession {
   std::unique_ptr<LiveWorker> worker;
   Cell inspected{},requested{};
   std::string description;
+  std::unique_ptr<LiveInventory> inventory;
   LiveThroughput throughput;
   int sentRate=0;
   bool retry=false;
@@ -196,6 +200,9 @@ class LiveSession {
   }
 public:
   int biome=0;
+  std::string slotMessage;
+  CreativeInventory creative;
+  tuff::vkc::JarArchive icons;
   Live* get() const {
     if(worker) throw std::logic_error("Simulation thread owns this world");
     return handle.get();
@@ -223,6 +230,16 @@ public:
     if(worker && requested!=p) {worker->inspect(p);requested=p;}
     return inspected==p?description:liveState(&mirror,mirror.at(p));
   }
+  uint64_t watch(Cell p,bool on) {
+    inventory.reset();
+    requested=p;
+    return worker->inspect(p,on);
+  }
+  const LiveInventory* contents(Cell p) const {return inspected==p?inventory.get():nullptr;}
+  uint64_t edit(const LiveSlot& slot,SlotAction action,const std::string& id) {
+    slotMessage.clear();
+    return worker->edit(slot,action,id);
+  }
   const auto& entities() const {return liveModels.entities();}
   LiveSession(const dda::RenderOptions& src, Cell dest, int preset, std::string* notice=nullptr):biome(preset) {
     if(_wcsicmp(src.schematicPath.extension().c_str(),L".litematic"))
@@ -232,6 +249,17 @@ public:
     if(notice) *notice=e.warning;
     if(!handle) throw std::runtime_error(e.text);
     mirror.initialize(liveInfo(get()));
+    if(icons.open(src.clientJarPath)) {
+      std::unordered_map<std::string,std::string> names;
+      tuff::vkc::loadZhCnBlockNames(icons,names,true);
+      for(auto& item:creative.items) {
+        auto it=names.find("minecraft:"+item.id);
+        if(it==names.end() || it->second.empty()) continue;
+        // Keep built-in Chinese names if the pack only has English labels.
+        if(item.label==item.id || std::any_of(it->second.begin(),it->second.end(),[](unsigned char c){return c>=128;}))
+          item.label=std::move(it->second);
+      }
+    }
     requested=dest;
     if(!baker.init(src.clientJarPath,{})) throw std::runtime_error("无法加载方块材质");
   }
@@ -269,6 +297,8 @@ public:
       mspt=next->mspt;
       inspected=next->inspected;
       description=next->description;
+      inventory=std::move(next->inventory);
+      if(!next->slotMessage.empty()) slotMessage=std::move(next->slotMessage);
       failure=std::move(next->error);
       mirror.apply(*next,[this](uint32_t id){return model(id);});
       entityChange=liveModels.collect(next->entities);

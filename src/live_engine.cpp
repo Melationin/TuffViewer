@@ -2,12 +2,14 @@
 #include "tuff/simulation/litematic_import.hpp"
 #include "tuff/simulation/redstone/controls_core.hpp"
 #include "tuff/simulation/world_eater_pack.hpp"
+#include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include <cstdio>
 #include <sstream>
 #include <unordered_map>
 
 using namespace tuff;
 struct Live {
+  uint64_t lastInspectionId=0;
   LitematicSnapshot snapshot;
   std::unordered_map<uint32_t, std::string> descriptions;
   litematicWorld& world() const { return *snapshot.world; }
@@ -190,5 +192,104 @@ void liveSections(const Live* sim,void* context,VisitSection visit) {
   sim->world().forEachStoredSection([&](Pos p,const BlockPalettedContainer& blocks) {
     for(int i=0;i<4096;++i) ids[i]=blocks.get(i);
     visit(context,{p.x,p.y,p.z},ids);
+  });
+}
+
+namespace {
+std::string shortId(std::string_view id) {
+  if(id.starts_with("minecraft:")) id.remove_prefix(10);
+  return std::string(id);
+}
+}
+void liveCatalog(void* context,VisitItem visit) {
+  for(auto* item:allItems()) {
+    if(!item || item==&airItem()) continue;
+    auto id=shortId(item->name());
+    std::string block=id;
+    if(id=="redstone") block="redstone_wire";
+    else if(id=="string") block="tripwire";
+    else if(id=="wheat_seeds") block="wheat";
+    else if(id=="sweet_berries") block="sweet_berry_bush";
+    else if(id=="carrot" || id=="potato") block+="s";
+    else if(id=="lever" || id.ends_with("_button")) block+="[face=floor,facing=north]";
+    try { (void)parse(block); }
+    catch(const std::exception&) {block.clear();}
+    visit(context,id.c_str(),block.c_str(),item->maxStackSize());
+  }
+}
+bool liveIsContainer(uint32_t state) {
+  return sim::containerKindFromBlockState(BlockState::fromId(state))!=sim::ContainerKind::Unknown;
+}
+
+bool liveReadInventory(Live* handle,Cell cell,LiveInventory* out) {
+  auto& w=handle->world();
+  const Pos pos{cell.x,cell.y,cell.z};
+  auto* first=w.containerAt(pos);
+  if(!first) return false;
+  auto state=w.getBlock(pos);
+  auto* second=static_cast<GridContainerBlockEntity*>(nullptr);
+  if(auto other=sim::resolveDoubleChestPartnerT(w,pos,state)) {
+    second=w.containerAt(*other);
+    // Vanilla combines the right half first.
+    if(second && state.getView("type")=="left") std::swap(first,second);
+  }
+  *out={};
+  std::snprintf(out->block,sizeof out->block,"%s",shortId(state.name()).c_str());
+  out->crafter=first->inv.kind==sim::ContainerKind::Crafter;
+  for(auto* part:{first,second}) {
+    if(!part) continue;
+    if(!part->inspectionId) part->inspectionId=++handle->lastInspectionId;
+    for(int i=0;i<part->inv.size();++i) {
+      if(out->size>=54) return false;
+      auto& slot=out->slots[out->size++];
+      const auto& stack=part->inv.getItem(i);
+      auto p=part->pos;
+      slot.pos={p.x,p.y,p.z};
+      slot.owner=part->inspectionId;
+      slot.index=i;
+      slot.disabled=part->inv.isSlotDisabled(i);
+      if(!stack.empty()) {
+        slot.count=stack.count;
+        std::snprintf(slot.item,sizeof slot.item,"%s",shortId(stack.id()).c_str());
+      }
+    }
+  }
+  out->columns=out->size==9?3:std::min(9,out->size);
+  return out->size>0;
+}
+
+bool liveEditSlot(Live* handle,const LiveSlot* seen,SlotAction action,const char* id,LiveError* error) {
+  return guard(error,[&] {
+    auto& w=handle->world();
+    Pos p{seen->pos.x,seen->pos.y,seen->pos.z};
+    auto* c=w.containerAt(p);
+    const int i=seen->index;
+    if(!c || !seen->owner || c->inspectionId!=seen->owner || i<0 || i>=c->inv.size())
+      throw std::runtime_error("容器已被替换");
+    auto stack=c->inv.getItem(i);
+    if(c->inv.isSlotDisabled(i)!=seen->disabled || seen->count!=(stack.empty()?0:stack.count)
+       || (!stack.empty() && shortId(stack.id())!=seen->item))
+      throw std::runtime_error("槽位已变化，请重试");
+    if(action==SlotAction::Toggle) {
+      if(!w.setCrafterSlotState(p,i,seen->disabled)) throw std::runtime_error("只能切换合成器的空槽位");
+      return;
+    }
+    if(seen->disabled) throw std::runtime_error("此槽位已禁用");
+    if(action==SlotAction::Clear || action==SlotAction::RemoveOne) {
+      if(stack.empty()) return;
+      if(action==SlotAction::Clear || --stack.count==0) stack={};
+    } else {
+      auto* item=id?itemByName(id):nullptr;
+      if(!item || item==&airItem()) throw std::runtime_error("请在创造背包中选择物品");
+      auto added=itemStack(item,1);
+      if(!stack.empty() && !stack.isSameItemSameComponents(added))
+        throw std::runtime_error("请先清空槽位或选择同种物品");
+      if(!c->inv.canPlaceItem(i,added)) throw std::runtime_error("此槽位不能放入该物品");
+      const int limit=c->inv.maxStackSize(added);
+      if(stack.count>=limit) return;
+      added.count=action==SlotAction::Fill?limit:stack.count+1;
+      stack=std::move(added);
+    }
+    if(!w.setContainerItem(p,i,stack)) throw std::runtime_error("写入失败");
   });
 }

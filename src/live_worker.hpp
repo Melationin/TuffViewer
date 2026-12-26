@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#include <utility>
 
 namespace viewer {
 inline constexpr int maxLiveTps=5000;
@@ -22,7 +23,8 @@ struct LiveFrame {
   std::vector<std::pair<uint32_t,std::string>> names;
   Cell inspected{};
   char description[1024]{};
-  std::string error;
+  std::unique_ptr<LiveInventory> inventory;
+  std::string error,slotMessage;
   uint64_t ack=0;
   double mspt=0;
 };
@@ -65,8 +67,8 @@ struct LiveCapture {
 // Acknowledging a frame wakes the publisher even if the world is paused.
 class LiveWorker {
   using Clock=std::chrono::steady_clock;
-  enum class Op { Rate, Step, Write, Use, Biome, Inspect };
-  struct Command {Op op; int value; Cell pos; std::string state; uint64_t serial;};
+  enum class Op { Rate, Step, Write, Use, Biome, Inspect, Slot };
+  struct Command {Op op; int value; Cell pos; std::string state; uint64_t serial; LiveSlot slot{};};
   Live* world;
   LiveCapture capture;
   // One UI producer, one simulation consumer. The consumer retires the
@@ -84,9 +86,9 @@ class LiveWorker {
   std::exception_ptr failure;
   std::thread thread;
 
-  uint64_t push(Op op,int value=0,Cell pos={},std::string state={}) {
+  uint64_t push(Op op,int value=0,Cell pos={},std::string state={},LiveSlot slot={}) {
     if(failed.load()) return submitted;
-    auto* node=new Node{{op,value,pos,std::move(state),++submitted}};
+    auto* node=new Node{{op,value,pos,std::move(state),++submitted,slot}};
     tail->next.store(node,std::memory_order_release);
     tail=node;
     wake.release();
@@ -101,17 +103,22 @@ class LiveWorker {
   void run(Cell cursor) try {
     int rate=0;
     auto due=Clock::now();
-    bool changed=false;
+    bool changed=false,watching=false;
     uint64_t serial=0;
     double cost=0;
-    std::string error;
+    std::string error,slotMessage;
     for(;;) {
       if(stopping.load()) return;
       if(changed && !published.load(std::memory_order_acquire)) {
         output=capture.capture(world,cursor,false);
+        if(watching) {
+          auto snapshot=std::make_unique<LiveInventory>();
+          if(liveReadInventory(world,cursor,snapshot.get())) output.inventory=std::move(snapshot);
+        }
         output.ack=serial;
         output.mspt=cost;
         output.error=std::move(error);
+        output.slotMessage=std::exchange(slotMessage,{});
         error.clear();
         published.store(true,std::memory_order_release);
         changed=false;
@@ -137,7 +144,13 @@ class LiveWorker {
             liveSet(world,cmd.pos,cmd.op==Op::Use?nullptr:cmd.state.c_str(),&e);
             break;
           case Op::Biome: liveHumidity(world,cmd.value); break;
-          case Op::Inspect: cursor=cmd.pos; break;
+          case Op::Inspect: cursor=cmd.pos; watching=cmd.value!=0; break;
+          case Op::Slot:
+            if(!liveEditSlot(world,&cmd.slot,SlotAction(cmd.value),cmd.state.c_str(),&e)) {
+              slotMessage=e.text;
+              e.text[0]=0;
+            }
+            break;
         }
       } else if(!rate) {
         wake.acquire();
@@ -178,7 +191,10 @@ public:
   uint64_t step(int n){return push(Op::Step,n);}
   uint64_t set(Cell p,const char* s){return push(s?Op::Write:Op::Use,0,p,s?s:"");}
   uint64_t humidity(bool humid){return push(Op::Biome,humid);}
-  uint64_t inspect(Cell p){return push(Op::Inspect,0,p);}
+  uint64_t inspect(Cell p,bool watch=false){return push(Op::Inspect,watch,p);}
+  uint64_t edit(const LiveSlot& slot,SlotAction action,const std::string& id) {
+    return push(Op::Slot,int(action),slot.pos,id,slot);
+  }
   std::optional<LiveFrame> take() {
     if(failed.load()) std::rethrow_exception(failure);
     if(!published.load(std::memory_order_acquire)) return {};

@@ -38,6 +38,42 @@ int wmain(int argc,wchar_t** argv) try {
   check(sim.info().chunks==4 && sim.info().tick==0,"placement");
   char label[1024];
   Cell dispenser{-1,64,-1};
+  LiveInventory inv{};
+  check(liveReadInventory(sim.get(),dispenser,&inv) && inv.size==9 && inv.columns==3 &&
+        inv.slots[0].count==3 && std::string(inv.slots[0].item)=="stone","dispenser slots");
+  auto& bag=sim.creative;
+  check(bag.items.size()>1000 && bag.held().id=="redstone_block" &&
+        bag.find("redstone") && bag.find("redstone")->state=="redstone_wire" &&
+        bag.find("diamond") && bag.find("diamond")->state.empty() &&
+        !bag.search("漏斗",2).empty() && bag.search("minecraft:STICKY_PISTON",1).size()==1,
+        "creative catalog");
+  LiveError slotError{};
+  auto oldSlot=inv.slots[1];
+  check(liveEditSlot(sim.get(),&oldSlot,SlotAction::Fill,"stone",&slotError),slotError.text);
+  check(!liveEditSlot(sim.get(),&oldSlot,SlotAction::Clear,"",&slotError),"reject stale edit");
+  check(liveReadInventory(sim.get(),dispenser,&inv) && inv.slots[1].count==64,"fill slot");
+  check(liveEditSlot(sim.get(),&inv.slots[1],SlotAction::Clear,"",&slotError),slotError.text);
+  {
+    LiveSession boxes(src,origin,0);
+    const Cell left{0,74,0},right{1,74,0};
+    boxes.set(left,"chest[facing=north,type=left]");
+    boxes.set(right,"chest[facing=north,type=right]");
+    check(liveReadInventory(boxes.get(),left,&inv) && inv.size==54 && inv.columns==9 &&
+          inv.slots[0].pos.x==right.x && inv.slots[27].pos.x==left.x,"double chest slot order");
+    check(liveEditSlot(boxes.get(),&inv.slots[53],SlotAction::Fill,"ender_pearl",&slotError),slotError.text);
+    check(liveReadInventory(boxes.get(),right,&inv) && inv.slots[53].count==16,"read from either half");
+    auto before=inv.slots[0];
+    boxes.set(right,"air");
+    boxes.set(right,"chest");
+    check(!liveEditSlot(boxes.get(),&before,SlotAction::AddOne,"stone",&slotError),"replaced container");
+    boxes.set(left,"crafter");
+    check(liveReadInventory(boxes.get(),left,&inv) && inv.crafter,"crafter slots");
+    check(liveEditSlot(boxes.get(),&inv.slots[4],SlotAction::Toggle,"",&slotError),slotError.text);
+    check(liveReadInventory(boxes.get(),left,&inv) && inv.slots[4].disabled,"disable slot");
+    check(!liveEditSlot(boxes.get(),&inv.slots[4],SlotAction::Fill,"stone",&slotError),"reject disabled slot");
+    check(liveEditSlot(boxes.get(),&inv.slots[4],SlotAction::Toggle,"",&slotError),slotError.text);
+    check(liveReadInventory(boxes.get(),left,&inv) && !inv.slots[4].disabled,"enable slot");
+  }
   liveInspect(sim.get(),dispenser,label,sizeof label);
   check(std::string(label).find("stone × 3")!=std::string::npos,label);
   std::unique_ptr<Projection> frame;
@@ -152,7 +188,15 @@ int wmain(int argc,wchar_t** argv) try {
     const auto initial=grid->blocks;
     const auto layers=grid->occupiedLayers();
     const auto* resident=scene.get();
+    waitFor(threaded.set(top,"barrel"));
+    waitFor(threaded.watch(top,true));
+    auto* slots=threaded.contents(top);
+    check(slots && slots->size==27,"async barrel contents");
+    waitFor(threaded.edit(slots->slots[25],SlotAction::AddOne,"iron_ingot"));
+    check(threaded.contents(top)->slots[25].count==1,"async container write");
     waitFor(threaded.set(top,"stone"));
+    check(!threaded.contents(top),"container removed");
+    waitFor(threaded.watch(top,false));
     check(grid->at(top) && grid->blocks==initial+1,"new section");
     check(scene.get()==resident && scene->cfg.lastLayer==23,"new block atlas and top bound");
     waitFor(threaded.set(top,"air"));

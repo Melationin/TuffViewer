@@ -1541,7 +1541,8 @@ bool StreamingImageWriter::finish() {
 }
 
 void loadZhCnBlockNames(const JarArchive& jar,
-                        std::unordered_map<std::string, std::string>& outNames) {
+                        std::unordered_map<std::string, std::string>& outNames,
+                        bool includeItems) {
   outNames.clear();
 
   auto parseLangJson = [&](std::string_view text) {
@@ -1549,16 +1550,18 @@ void loadZhCnBlockNames(const JarArchive& jar,
     if (!json::parse(text, root) || !root.isObject()) {
       return;
     }
-    constexpr std::string_view kPrefix = "block.minecraft.";
+    constexpr std::string_view blockPrefix = "block.minecraft.";
+    constexpr std::string_view itemPrefix = "item.minecraft.";
     for (const auto& kv : root.asObject()) {
       if (!kv.second.isString()) {
         continue;
       }
       const std::string_view key = kv.first;
-      if (!key.starts_with(kPrefix)) {
+      auto prefix = includeItems && key.starts_with(itemPrefix) ? itemPrefix : blockPrefix;
+      if (!key.starts_with(prefix)) {
         continue;
       }
-      const std::string_view shortName = key.substr(kPrefix.size());
+      const std::string_view shortName = key.substr(prefix.size());
       if (shortName.find('.') != std::string_view::npos || shortName.empty()) {
         continue;
       }

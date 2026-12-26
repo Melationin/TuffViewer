@@ -16,9 +16,11 @@ int rate=20, preset=0;
 int anchor[3]{0,64,0}, cursor[3]{0,64,0};
 char brush[256]="redstone_block";
 std::string liveMessage;
+#include "live_inventory.inl"
 
 void endLab() {
   input.unlock();
+  menu={};
   running=lab=false;
   sim.reset();
   if(original) {
@@ -65,6 +67,8 @@ void pollLab() {
       camera.pose.pitch=-.53f;
     }
     sim=std::move(r.sim);
+    menu={};
+    chooseSlot(0);
     scene=std::move(r.view);
     std::copy_n(anchor,3,cursor);
     stats.bind(scene->stats,ImGui::GetTime());
@@ -96,10 +100,15 @@ void labClick(int w,int h) {
   cursor[0]=p.x; cursor[1]=p.y; cursor[2]=p.z;
   switch(action) {
     case BlockAction::Break: liveChange(0,p,"air"); break;
-    case BlockAction::Place: liveChange(0,p,brush); break;
+    case BlockAction::Place:
+      if(*brush) liveChange(0,p,brush);
+      else liveMessage="当前物品不能作为方块放置";
+      break;
+    case BlockAction::Open: openInventory(p); break;
     case BlockAction::Use: liveChange(0,p); break;
     case BlockAction::Pick:
-      std::snprintf(brush,sizeof brush,"%s",liveState(sim->view(),liveAt(sim->view(),p)));
+      sim->creative.pickState(liveState(sim->view(),liveAt(sim->view(),p)));
+      chooseSlot(sim->creative.selected);
       break;
   }
 }
@@ -152,6 +161,10 @@ void drawLab(float width,float top,float height,float side) {
       std::snprintf(pos,sizeof pos,"%d  %d  %d    %s",p.x,p.y,p.z,liveState(sim->view(),liveAt(sim->view(),p)));
       d->AddRectFilled({12*s,top+12*s},{32*s+ImGui::CalcTextSize(pos).x,top+42*s},IM_COL32(15,21,28,222),4*s);
       d->AddText({22*s,top+18*s},light,pos);
+    }
+    if(!menu.visible && width>=280*s) {
+      float pitch=std::min(47*s,(width-30*s)/9);
+      drawHotbar((width-9*pitch)*.5f,top+height-pitch-13*s,pitch,false);
     }
     d->PopClipRect();
   }
@@ -229,9 +242,12 @@ void drawLab(float width,float top,float height,float side) {
     ImGui::TextDisabled("重载和退出会清除临时修改");
     if(sim) {
       header("方块编辑");
+      if(ImGui::Button("创造背包    E",{full,0})) openInventory();
+      const bool container=liveIsContainer(sim->view()->at(cell()));
+      if(container && ImGui::Button("打开容器",{full,0})) openInventory(cell());
       if(ImGui::CollapsingHeader("漫游与方块操作")) {
         ImGui::TextUnformatted("左键进入漫游，Esc 释放鼠标\nWASD / 方向键移动，鼠标转向\n空格上升，Shift 下降，滚轮调速\n左键破坏，右键使用或放置\nShift + 右键强制放置，中键吸取");
-        ImGui::TextDisabled("可使用拉杆、按钮、栅栏门和音符盒");
+        ImGui::TextDisabled("E 打开背包，数字键 1–9 切换快捷栏");
       }
       const char* names[]{"红石块","拉杆","红石粉","红石灯","石头","草方块","侦测器","按钮"};
       const char* ids[]{"redstone_block","lever[face=floor,facing=north]","redstone_wire","redstone_lamp","stone","grass_block","observer[facing=north]","stone_button[face=floor,facing=north]"};
@@ -239,17 +255,24 @@ void drawLab(float width,float top,float height,float side) {
         if(i%4) ImGui::SameLine();
         bool sel=std::string_view(brush)==ids[i];
         if(sel) ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32(35,98,81,255));
-        if(ImGui::Button(names[i],{(full-21*s)/4,0})) std::snprintf(brush,sizeof brush,"%s",ids[i]);
+        if(ImGui::Button(names[i],{(full-21*s)/4,0})) {
+          sim->creative.pickState(ids[i]);chooseSlot(sim->creative.selected);
+        }
         if(sel) ImGui::PopStyleColor();
       }
       ImGui::SetNextItemWidth(full);
-      ImGui::InputTextWithHint("##state","方块 ID[属性=值]",brush,sizeof brush);
+      if(ImGui::InputTextWithHint("##state","方块 ID[属性=值]",brush,sizeof brush))
+        sim->creative.pickState(brush);
       coords("cursor",cursor);
+      ImGui::BeginDisabled(!*brush);
       if(ImGui::Button("写入",{(full-14*s)/3,0})) liveChange(0,cell(),brush);
+      ImGui::EndDisabled();
       ImGui::SameLine();
       if(ImGui::Button("移除",{(full-14*s)/3,0})) liveChange(0,cell(),"air");
       ImGui::SameLine();
-      if(ImGui::Button("使用",{(full-14*s)/3,0})) liveChange(0,cell());
+      if(ImGui::Button("使用",{(full-14*s)/3,0})) {
+        if(container) openInventory(cell()); else liveChange(0,cell());
+      }
       ImGui::TextWrapped("%s",sim->inspect(cell()).c_str());
       if(ImGui::Checkbox("实体模型",&quality.entities)) dirty=true;
       ImGui::SameLine();
@@ -263,4 +286,5 @@ void drawLab(float width,float top,float height,float side) {
   ImGui::EndChild();
   ImGui::PopStyleVar(4);
   ImGui::PopStyleColor();
+  drawInventory(width);
 }

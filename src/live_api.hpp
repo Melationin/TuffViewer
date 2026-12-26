@@ -37,4 +37,23 @@ LIVE_API const char* liveState(Live* sim, uint32_t id);
 LIVE_API void liveInspect(Live* sim, Cell p, char* dst, int capacity);
 LIVE_API int liveEntities(const Live* sim, LiveEntity* dst, int capacity);
 LIVE_API void liveSections(const Live* sim, void* context, VisitSection visit);
+struct LiveSlot {
+  Cell pos;
+  uint64_t owner;
+  int index, count;
+  bool disabled;
+  char item[96];
+};
+struct LiveInventory {
+  int size, columns;
+  bool crafter;
+  char block[96];
+  LiveSlot slots[54];
+};
+enum class SlotAction { Fill, AddOne, RemoveOne, Clear, Toggle };
+using VisitItem = void(*)(void*,const char* item,const char* block,int limit);
+LIVE_API void liveCatalog(void* context,VisitItem visit);
+LIVE_API bool liveIsContainer(uint32_t state);
+LIVE_API bool liveReadInventory(Live*,Cell,LiveInventory*);
+LIVE_API bool liveEditSlot(Live*,const LiveSlot*,SlotAction,const char*,LiveError*);
 #undef LIVE_API

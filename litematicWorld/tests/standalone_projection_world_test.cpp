@@ -104,12 +104,12 @@ void runtimeDimensions() {
     }
   }
 }
-void init(Grid &w) {
+void init(auto &w) {
   registerStandardBlocksPack(w.behaviours());
   w.finalizeBehaviours();
   w.random.setSeed(26);
 }
-void run(Grid &w, int ticks) {
+void run(auto &w, int ticks) {
   for (int i = 0; i < ticks; ++i)
     w.tick();
 }
@@ -232,6 +232,146 @@ void watchedDoubleChest() {
   assert(!h->sleeping);
   w.tick();
   assert(h->inv.getItem(0).is(Items::DIAMOND));
+}
+
+// Vanilla 26.1: an ordinary hopper stays enabled. A cart is disabled after GT 1.
+// Covering a chest leaves the old outputs visible until a comparator update.
+void testChestPullUpdates(bool cart) {
+  enum Load { Empty, Incompatible, Full, FitsRight };
+  struct Case {
+    Load load;
+    int left, right;
+    bool cover;
+    int afterLeft, afterRight;
+    int output; // Left and right outputs. A full block hopper skips the pull.
+  };
+  const Case cases[] = {
+      {Empty, 1, 0, false, 0, 0, 0}, {Empty, 2, 0, true, 1, 0, 0},
+      {Incompatible, 1, 0, true, 1, 0, 1},
+      {Incompatible, 2, 0, true, 2, 0, 1},
+      {Full, 1, 0, true, 1, 0, 1},   {Empty, 0, 0, false, 0, 0, 0},
+      {Empty, 0, 1, false, 0, 0, 0}, {Full, 1, 1, true, 1, 1, 0},
+      {FitsRight, 1, 1, true, 1, 0, 0},
+      {Empty, 2, 0, false, 1, 0, 11},
+      {Incompatible, 0, 2, true, 0, 2, 10},
+      {Empty, 1, 1, false, 1, 0, 11},
+  };
+  for (const auto &c : cases) {
+    litematicWorld w(16, 16, 63, 67);
+    init(w);
+    const Pos left{7, 65, 7}, right{8, 65, 7};
+    const Pos ca{7, 65, 8}, cb{8, 65, 8};
+    auto output = [&] {
+      return 10 * w.comparatorOutput(ca) + w.comparatorOutput(cb);
+    };
+    for (int x : {7, 8}) {
+      w.setBlock({x, 63, 7}, Blocks::STONE.defaultState());
+      w.setBlock({x, 64, 8}, Blocks::STONE.defaultState());
+    }
+    const auto chest = Blocks::CHEST.defaultState().with("facing", "north");
+    w.setBlock(left, chest.with("type", "left"));
+    w.setBlock(right, chest.with("type", "right"));
+    assert(w.getBlock(left).getView("type") == "left");
+    assert(w.getBlock(right).getView("type") == "right");
+    const auto &rightItem = c.load == FitsRight ? Items::DIRT : Items::SMOOTH_STONE;
+    if (c.left)
+      w.setContainerItem(left, 0, ItemStack(Items::SMOOTH_STONE, c.left));
+    if (c.right)
+      w.setContainerItem(right, 0, ItemStack(rightItem, c.right));
+    for (Pos p : {ca, cb})
+      w.setBlock(p, Blocks::COMPARATOR.defaultState().with("facing", "north"));
+    run(w, 5);
+    for (auto state : {Blocks::STONE.defaultState(), Blocks::AIR.defaultState()}) {
+      for (Pos p : {ca, cb})
+        w.setBlock(p.relative(Direction::Up), state);
+      run(w, 3);
+    }
+    const int initial = c.left || c.right ? 11 : 0;
+    assert(output() == initial);
+    if (c.cover)
+      w.setBlock(left.relative(Direction::Up), Blocks::STONE.defaultState());
+    run(w, 4);
+    assert(output() == initial);
+
+    const int fill = c.load == Empty ? 0 : (c.load == Full ? 64 : 63);
+    const Pos hp{8, 64, 7};
+    GridEntity *mc = nullptr;
+    if (cart) {
+      mc = w.addGridEntity(GridEntity::makeMinecart(
+          {8.5, 64.05, 7.5}, GridCartKind::Hopper));
+    } else {
+      w.setBlock(hp, Blocks::HOPPER.defaultState().with("facing", "down"));
+    }
+    if (fill) {
+      for (int slot = 0; slot < 5; ++slot) {
+        const ItemStack stack(Items::DIRT, fill);
+        if (mc)
+          mc->cargo->setItem(slot, stack);
+        else
+          w.setContainerItem(hp, slot, stack);
+      }
+    }
+    const int expected = !cart && c.load == Full ? initial : c.output;
+    for (int tick = 1; tick <= 6; ++tick) {
+      w.tick();
+      if (mc)
+        mc->hopperEnabled = false;
+      assert(output() == (tick < 3 ? initial : expected));
+    }
+    const auto &a = w.containerAt(left)->inv.getItem(0);
+    const auto &b = w.containerAt(right)->inv.getItem(0);
+    assert(a.count == c.afterLeft && (a.empty() || a.is(Items::SMOOTH_STONE)));
+    assert(b.count == c.afterRight && (b.empty() || b.is(rightItem)));
+    const int moved = c.left + c.right - c.afterLeft - c.afterRight;
+    for (int slot = 0; slot < 5; ++slot) {
+      const auto &stack = mc ? mc->cargo->getItem(slot)
+                             : w.containerAt(hp)->inv.getItem(slot);
+      assert(stack.count == fill + (slot == 0 ? moved : 0));
+      assert(stack.empty() || stack.is(fill ? Items::DIRT : Items::SMOOTH_STONE));
+    }
+  }
+}
+
+// No comparator at first. A comparator placed beside the other chest half
+// must wake the hopper even when a conductor separates it from the chest.
+void testLateChestComparator() {
+  for (int distance : {1, 2}) {
+    litematicWorld w(16, 16, 63, 67);
+    init(w);
+    const Pos left{7, 65, 7}, right{8, 65, 7}, hp{8, 64, 7};
+    const Pos read{7, 65, 7 + distance};
+    const Pos cover = left.relative(Direction::Up);
+    const auto chest = Blocks::CHEST.defaultState().with("facing", "north");
+    w.setBlock(left, chest.with("type", "left"));
+    w.setBlock(right, chest.with("type", "right"));
+    w.setBlock(read.relative(Direction::Down), Blocks::STONE.defaultState());
+    if (distance == 2)
+      w.setBlock({7, 65, 8}, Blocks::STONE.defaultState());
+    w.setBlock(hp, Blocks::HOPPER.defaultState().with("facing", "down"));
+    w.setContainerItem(left, 0, ItemStack(Items::STONE, 2));
+    for (int i = 0; i < 5; ++i)
+      w.setContainerItem(hp, i, ItemStack(Items::DIRT, 63));
+    const auto &attempts = w.containerAt(hp)->transferAttempts;
+    run(w, 6);
+    assert(attempts == 1);
+    w.setBlock(read, Blocks::COMPARATOR.defaultState().with("facing", "north"));
+    run(w, 5);
+    assert(attempts == 6 && w.comparatorOutput(read) == 1);
+    for (bool blocked : {true, false}) {
+      w.setBlock(cover, blocked ? Blocks::STONE.defaultState()
+                                : Blocks::AIR.defaultState());
+      run(w, 2);
+      assert(w.comparatorOutput(read) == (blocked ? 1 : 0));
+      w.tick();
+      assert(w.comparatorOutput(read) == (blocked ? 0 : 1));
+    }
+    w.setBlock(read, Blocks::AIR.defaultState());
+    w.tick();
+    const auto idle = attempts;
+    run(w, 5);
+    assert(attempts == idle);
+    assert(w.containerAt(left)->inv.getItem(0).count == 2);
+  }
 }
 
 void cartTransfers() {
@@ -441,6 +581,9 @@ static void testLitematicPaletteParity() {
 }
 
 int main() {
+  testChestPullUpdates(true);
+  testChestPullUpdates(false);
+  testLateChestComparator();
   testLitematicPaletteParity();
   runtimeDimensions();
   sleepAndTransfer();

@@ -43,7 +43,7 @@ python3 litematicWorld/tests/projection_cli_smoke.py --generate build-projection
 
 例如 `basic` 的 X 从 10 到 17，横跨区块边界 16，所以需要两列区块。即使投影尺寸相同，起点不同也可能改变加载数量。
 
-每段使用与完整世界 `BlockSection` 相同的 [BlockPalettedContainer](https://github.com/Melationin/TuffMC/blob/a6d9a7266d13e08cdf296cfcaaf339477babd9ad/include/tuff/world/chunk/paletted_container.hpp)。单值区段无需额外分配调色板页，混合区段使用 1、2、4、8 位索引，超过 256 种状态时转为 16 位直接存储。快照导入后压缩各段，运行中删除最后一个非默认方块时立即回收该段的页。区块元数据始终保留。
+每段使用与完整世界 `BlockSection` 相同的 [BlockPalettedContainer](https://github.com/Melationin/TuffMC/blob/d1ece706baf0b67573d43189c5c1e48fb23438f7/include/tuff/world/chunk/paletted_container.hpp)。单值区段无需额外分配调色板页，混合区段使用 1、2、4、8 位索引，超过 256 种状态时转为 16 位直接存储。快照导入后压缩各段，运行中删除最后一个非默认方块时立即回收该段的页。区块元数据始终保留。
 
 输出中的 `size` 表示原投影尺寸，`grid` 表示加载范围，`chunks` 是区块数，`chunk_origin` 是最小区块坐标。`chunk_bytes` 统计区块对象和调色板页的字节数，其中页占用单列为 `palette_bytes`。命令行默认给这两部分合计 256 MiB，可用 `--max-grid-mib 512` 调整。NBT、容器、实体、分配器管理开销和临时工作空间另计。
 
@@ -87,7 +87,7 @@ int main() {
 }
 ```
 
-已有的 `ProjectionWorld<X, Z>` 和 `FixedGridWorld<X, Z>` 保留编译期尺寸、连续数组与原构造方式。详见[共享 Tick 逻辑](https://github.com/Melationin/TuffMC/blob/a6d9a7266d13e08cdf296cfcaaf339477babd9ad/docs/simulation.md)。
+已有的 `ProjectionWorld<X, Z>` 和 `FixedGridWorld<X, Z>` 保留编译期尺寸、连续数组与原构造方式。详见[共享 Tick 逻辑](https://github.com/Melationin/TuffMC/blob/d1ece706baf0b67573d43189c5c1e48fb23438f7/docs/simulation.md)。
 
 用 `setContainerItem` 写入库存。如果直接修改容器的 `inv`，随后调用 `setContainerChanged(pos)` 通知监听者。自定义配方用 `setCraftingMatcher` 与 `setSmeltingMatcher`。如需命令方块或刷怪笼矿车，应显式设置 `cartCommand` 或 `cartSpawner`，缺少回调时执行该行为会报错。
 

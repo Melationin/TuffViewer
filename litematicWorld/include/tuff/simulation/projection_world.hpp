@@ -81,9 +81,10 @@ struct GridContainerBlockEntity {
   int cookingTotalTime = 200;
   bool removed = false;
   bool sleeping = false;
-  bool retryCart = false;
+  bool retryTransfer = false;
   std::vector<Pos> watched{};
   std::uint64_t transferAttempts = 0;
+  std::uint64_t inspectionId = 0; // Assigned lazily by the editor.
 
   [[nodiscard]] bool isOnCooldown() const noexcept {
     return transferCooldown > 0;
@@ -287,6 +288,8 @@ public:
       return false;
     }
     notifyHoppers(p);
+    if (state.is(Blocks::COMPARATOR))
+      wakeChestHoppersNearComparator(p);
     setCell(cellIndex(p), state.id());
     return true;
   }
@@ -1095,6 +1098,14 @@ public:
         wakeHopper(p);
   }
 
+  void wakeChestHoppersNearComparator(Pos pos) {
+    if (hopperListeners_.empty())
+      return;
+    for (Pos p : sim::hopper_detail::comparatorPositions(pos))
+      if (sim::isChestBlockState(getBlock(p)))
+        notifyHoppers(p);
+  }
+
   void detachHopperListeners(GridContainerBlockEntity &be) noexcept {
     for (Pos pos : be.watched) {
       auto it = hopperListeners_.find(pos);
@@ -1180,14 +1191,17 @@ public:
       return nullptr;
     // Multiple candidates require a fresh random choice on the next attempt.
     if (hopper && candidates.size() > 1)
-      hopper->retryCart = true;
+      hopper->retryTransfer = true;
     return candidates[random.nextInt(static_cast<int>(candidates.size()))];
   }
 
   void collectHopperCart(GridEntity &cart) {
     using Traits = sim::ContainerWorldTraits<ProjectionWorld>;
     auto &inv = *cart.cargo;
-    if (inv.isInventoryFull())
+    Pos above = cart.blockPosition();
+    above.y = collisionFloorToInt(cart.position.y + 1.5);
+    // A full cart still triggers chest updates on failed extraction.
+    if (inv.isInventoryFull() && !sim::isChestBlockState(getBlock(above)))
       return;
     auto collect = [&](const Aabb &box) {
       bool consumed = false;
@@ -1203,10 +1217,9 @@ public:
       });
       return consumed;
     };
-    Pos above = cart.blockPosition();
-    above.y = collisionFloorToInt(cart.position.y + 1.5);
     auto src = Traits::resolveView(*this, above);
     if (src.valid()) {
+      const bool chest = sim::isChestBlockState(getBlock(above));
       const bool furnace = Traits::viewIsSingleFurnace(src);
       const bool brewing =
           src.first->inv.kind == sim::ContainerKind::BrewingStand;
@@ -1220,11 +1233,16 @@ public:
                                              original, Direction::Down))
           continue;
         auto one = Traits::viewRemoveItem(*this, src, slot, 1);
-        if (sim::insertFromFace(inv, one, Direction::Up).empty()) {
+        if (chest)
           Traits::viewSetHalfChanged(*this, src, slot);
+        if (sim::insertFromFace(inv, one, Direction::Up).empty()) {
+          Traits::viewSetChanged(*this, src);
           return;
         }
         Traits::viewRestoreItem(src, slot, original);
+        // Only an emptied slot needs vanilla's notifying setItem on rollback.
+        if (chest && original.count == 1)
+          Traits::viewSetHalfChanged(*this, src, slot);
       }
     } else if (collect(sim::hopperSuckAabbWorldSim({0, 0, 0}).move(
                    cart.position.x - 0.5, cart.position.y,
@@ -2045,6 +2063,8 @@ private:
            state.is(Blocks::DROPPER));
       if (!retain)
         world.notifyHoppers(pos);
+      if (state.is(Blocks::COMPARATOR) && !old.sameBlock(state))
+        world.wakeChestHoppersNearComparator(pos);
       world.setCell(idx, state.id());
       return old;
     }
@@ -2424,13 +2444,13 @@ private:
                   hopper->tickedGameTime = time_;
                   break;
                 }
-                hopper->retryCart = false;
+                hopper->retryTransfer = false;
                 const auto result = sim::hopperPushItemsTickT(*this, pos, state,
                                                               *hopper, time_);
                 if (result != sim::HopperTickStatus::OnCooldown)
                   ++hopper->transferAttempts;
                 if (result == sim::HopperTickStatus::NoOp && !hopper->removed &&
-                    !hopper->retryCart && containerAt(pos) == hopper.get() &&
+                    !hopper->retryTransfer && containerAt(pos) == hopper.get() &&
                     getBlock(pos) == state && !hopper->isOnCooldown())
                   putHopperToSleep(*hopper);
               }
@@ -2582,6 +2602,15 @@ struct ContainerWorldTraits<ProjectionWorld<SizeX, SizeZ>>
   }
 
   static void wakeHopper(W &world, Pos p) { world.wakeHopper(p); }
+  static void onFailedChestPull(W &world, HopperHandle &hopper,
+                                const ResolvedView &src) {
+    const auto observed = [&](const auto &half) {
+      return half && !half->inv.isEmpty() &&
+             hopper_detail::hasNearbyComparator(world, half->pos);
+    };
+    if (observed(src.first) || observed(src.second))
+      hopper.retryTransfer = true;
+  }
   static void wakeHopperHandle(W &, HopperHandle &h) { h.sleeping = false; }
   static void onHopperPoweredChanged(W &world, Pos p, bool) {
     world.wakeHopper(p);

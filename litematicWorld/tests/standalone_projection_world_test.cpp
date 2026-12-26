@@ -119,6 +119,68 @@ GridEntity *cart(Grid &w, Vec3 pos, GridCartKind type) {
   return e;
 }
 
+void testRailSlopeRequiresConnection() {
+  for (const Block *rail : {&Blocks::RAIL, &Blocks::POWERED_RAIL,
+                            &Blocks::ACTIVATOR_RAIL, &Blocks::DETECTOR_RAIL}) {
+    for (bool crossing : {true, false}) {
+      litematicWorld w(16, 16, 63, 67);
+      init(w);
+      const Pos low{7, 64, 7};
+      w.setBlock({7, 63, 7}, Blocks::STONE.defaultState());
+      // A high east-west line already has both connections. A single
+      // high north-south rail can accept the slope.
+      for (int x = 6; x <= 8; ++x) {
+        if (!crossing && x != 7)
+          continue;
+        w.setBlock({x, 64, 6}, Blocks::STONE.defaultState());
+        w.setBlock({x, 65, 6}, Blocks::RAIL.defaultState().with(
+                                   "shape", crossing ? "east_west" : "north_south"));
+      }
+      w.setBlock(low, rail->defaultState().with("shape", "north_south"));
+      for (int i = 0; i < 5; ++i)
+        w.tick();
+      const auto shape = w.getBlock(low).getView("shape");
+      assert(shape == (crossing ? "north_south" : "ascending_north"));
+    }
+  }
+}
+
+void testDispenserWaterloggedSlab() {
+  for (bool wet : {false, true}) {
+    litematicWorld w(16, 16, 63, 68);
+    init(w);
+    const Pos source{7, 66, 3}, target{8, 66, 3};
+    w.setBlock(source, Blocks::DISPENSER.defaultState().with("facing", "east"));
+    w.setBlock(target, Blocks::STONE_SLAB.defaultState().with("type", "bottom")
+                           .with("waterlogged", wet ? "true" : "false"));
+    w.setContainerItem(source, 0, ItemStack(Items::WATER_BUCKET));
+    w.setBlock({6, 66, 3}, Blocks::REDSTONE_BLOCK.defaultState());
+    run(w, 4);
+    assert(w.getBlock(target).is(Blocks::STONE_SLAB));
+    assert(w.getBlock(target).getView("waterlogged") == "true");
+    assert(w.containerAt(source)->inv.getItem(0).is(Items::BUCKET));
+    assert(w.gridEntityCount() == 0);
+  }
+}
+
+void testEditedInventoryComparator() {
+  for (const Block *block : {&Blocks::CHEST, &Blocks::BARREL, &Blocks::HOPPER}) {
+    litematicWorld w(16, 16, 63, 67);
+    init(w);
+    const Pos source{7, 64, 7}, read{8, 64, 7};
+    w.setBlock({8, 63, 7}, Blocks::STONE.defaultState());
+    w.setBlock(source, block->defaultState());
+    w.setBlock(read, Blocks::COMPARATOR.defaultState().with("facing", "west"));
+    run(w, 6);
+    w.setContainerItem(source, 0, ItemStack(Items::STONE, 64));
+    run(w, 2);
+    assert(w.comparatorOutput(read) == (block == &Blocks::HOPPER ? 3 : 1));
+    w.setContainerItem(source, 0, {});
+    run(w, 2);
+    assert(w.comparatorOutput(read) == 0);
+  }
+}
+
 void sleepAndTransfer() {
   Grid w(0, 32);
   init(w);
@@ -586,6 +648,9 @@ int main() {
   testLateChestComparator();
   testLitematicPaletteParity();
   runtimeDimensions();
+  testRailSlopeRequiresConnection();
+  testDispenserWaterloggedSlab();
+  testEditedInventoryComparator();
   sleepAndTransfer();
   cooldownOrder();
   overlappingCarts();

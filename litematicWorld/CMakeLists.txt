@@ -17,7 +17,7 @@ else()
   include(FetchContent)
   FetchContent_Declare(tuffmc
     GIT_REPOSITORY https://github.com/Melationin/TuffMC.git
-    GIT_TAG bfd4621c74549612dc0615f1484f2fa0041bf89a
+    GIT_TAG 3acd62634805d269555edf292c4cf98f72c2eb19
     GIT_SUBMODULES "")
   FetchContent_MakeAvailable(tuffmc)
   set(TUFFMC_SOURCE_DIR "${tuffmc_SOURCE_DIR}")

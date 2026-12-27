@@ -159,6 +159,7 @@ public:
     m.progress = 0;
     m.tryTicks = 0;
     m.target = dest;
+    w.trackNavigation(e);
     const bool ok = search(w, e, dest);
     m.delayed = !ok;
     if (!ok) m.lastRepath = w.gameTime();
@@ -191,9 +192,9 @@ public:
     const bool attracts =
         m.kind == GridMobKind::Zombie || m.kind == GridMobKind::ZombifiedPiglin;
     if (m.egg &&
-        (!validEgg(w, *m.egg) || m.tryTicks > 1200 || m.tryTicks < -3600))
+        (!w.simulateMobBehaviors || !validEgg(w, *m.egg) || m.tryTicks > 1200 || m.tryTicks < -3600))
       stopEgg(e);
-    if (attracts && !m.target && !m.egg) {
+    if (w.simulateMobBehaviors && attracts && !m.target && !m.egg) {
       if (m.cooldown > 0)
         --m.cooldown;
       else if (w.mobGriefing) {
@@ -214,6 +215,7 @@ public:
         if (found) {
           m.egg = *found;
           m.target = found->offset(0, 1, 0);
+          w.trackNavigation(e);
           m.progress = 0;
           m.tryTicks = 0;
           m.cooldown = 10;
@@ -258,8 +260,14 @@ public:
           e.yaw = static_cast<float>(std::atan2(-dx, dz) * 180. /
                                      3.141592653589793);
         }
-        if (e.onGround && p.y > e.position.y + .5)
-          e.deltaMovement.y = .42;
+        if (e.onGround && p.y > e.position.y + .5) {
+          const bool honey = w.getBlock(e.blockPosition()).is(Blocks::HONEY_BLOCK) ||
+              w.getBlock(e.onPos(w, 0.500001f)).is(Blocks::HONEY_BLOCK);
+          const float jump = sim::living::jumpPower(
+              m.jumpStrength, 1.0f, honey ? 0.5f : 1.0f);
+          if (jump > 1.0e-5f)
+            e.deltaMovement.y = std::max(e.deltaMovement.y, double(jump));
+        }
       }
       if (m.egg) {
         const auto egg = *m.egg;
@@ -306,18 +314,6 @@ public:
           m.target.reset();
       }
     }
-    // Physics is independent of having a navigation request. The caller must
-    // not also run another travel/gravity pass for this entity in the same
-    // tick.
-    e.move(w, e.deltaMovement);
-    if (!e.noGravity)
-      e.deltaMovement.y -= .08;
-    if (e.horizontalCollision && m.target && !m.egg)
-      m.delayed = true;
-    e.deltaMovement.x *= e.onGround ? .546 : .91;
-    e.deltaMovement.z *= e.onGround ? .546 : .91;
-    e.deltaMovement.y *= .98;
-    e.applyEffectsFromBlocks(w);
   }
 };
 } // namespace tuff

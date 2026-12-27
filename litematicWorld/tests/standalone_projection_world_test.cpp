@@ -119,9 +119,79 @@ GridEntity *cart(Grid &w, Vec3 pos, GridCartKind type) {
   return e;
 }
 
+void testPassiveMotion() {
+  litematicWorld w(16, 16, 63, 72);
+  init(w);
+  assert(!w.simulateMobBehaviors);
+  for (int x = 0; x < 16; ++x)
+    for (int z = 0; z < 16; ++z)
+      w.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
+
+  // Same initial state and expected velocities as TUFF entity_precision.
+  for (auto floor : {Blocks::STONE.defaultState(), Blocks::ICE.defaultState()}) {
+    w.rawSetBlock({4, 63, 3}, floor);
+    auto m = GridEntity::makeMob({4.5, 64, 3.5}, GridMobKind::Pig);
+    m.onGround = true;
+    m.deltaMovement = {0.25, -0.1, 0};
+    m.tick(w);
+    const float f = floor.is(Blocks::ICE) ? 0.98f : 0.6f;
+    assert(m.position.x == 4.75 && m.position.y == 64);
+    assert(m.deltaMovement.x == 0.25 * (f * 0.91f));
+    assert(m.deltaMovement.y == -0.08 * 0.98f);
+  }
+  w.rawSetBlock({4, 63, 3}, Blocks::STONE.defaultState());
+  for (auto fluid : {Blocks::WATER.defaultState(), Blocks::LAVA.defaultState()}) {
+    w.rawSetBlock({4, 65, 3}, fluid);
+    auto m = GridEntity::makeMob({4.5, 65, 3.5}, GridMobKind::Pig);
+    m.deltaMovement = {0.125, 0, 0};
+    m.tick(w);
+    const bool water = fluid.is(Blocks::WATER);
+    assert(m.deltaMovement.x == 0.125 * (water ? 0.8f : 0.5));
+    assert(m.deltaMovement.y == (water ? -0.005 : -0.02));
+    auto drop = GridEntity::makeItem({4.5, 65, 3.5}, ItemStack(Items::STONE),
+                                     {0.125, 0, 0});
+    drop.tick(w);
+    assert(drop.deltaMovement.y == double(5.0e-4f) * 0.98);
+    assert(drop.deltaMovement.x == 0.125 * (water ? 0.99f : 0.95f) * 0.98f);
+  }
+  w.rawSetBlock({4, 65, 3}, Blocks::AIR.defaultState());
+  auto m = GridEntity::makeMob({4.5, 66, 3.5}, GridMobKind::Pig);
+  m.noGravity = true;
+  m.deltaMovement = {0.0029, 0, 0.003};
+  m.tick(w);
+  assert(m.deltaMovement.x == 0 && m.deltaMovement.y == 0);
+  assert(m.deltaMovement.z == 0.003 * 0.91f);
+  m.mob->noAi = true;
+  m.noGravity = false;
+  m.deltaMovement = {0.5, -0.5, 0};
+  m.tick(w);
+  assert(m.position.x == 4.5 && m.position.y == 66);
+
+  auto step = [&](GridMobKind kind) {
+    auto e = GridEntity::makeMob({4, 64, 3.5}, kind);
+    e.onGround = true;
+    e.deltaMovement = {1.125, -0.08, 0};
+    e.tick(w);
+    return e.position.y;
+  };
+  w.rawSetBlock({5, 64, 3}, Blocks::STONE_SLAB.defaultState().with("type", "bottom"));
+  assert(step(GridMobKind::Pig) == 64.5);
+  auto item = GridEntity::makeItem({4, 64, 3.5}, ItemStack(Items::STONE));
+  item.onGround = true;
+  item.move(w, {1.125, -0.08, 0});
+  assert(item.position.y == 64 && item.position.x < 5);
+  w.rawSetBlock({5, 64, 3}, Blocks::STONE.defaultState());
+  assert(step(GridMobKind::Pig) == 64);
+  assert(step(GridMobKind::IronGolem) == 65);
+  assert(step(GridMobKind::Mule) == 65);
+  w.rawSetBlock({5, 67, 3}, Blocks::STONE.defaultState());
+  assert(step(GridMobKind::IronGolem) == 64);
+}
+
 void testProjectionFarmMobs() {
   auto floor = [](auto &w) {
     init(w);
+    w.simulateMobBehaviors = true;
     for (int x = 0; x < 32; ++x)
       for (int z = 0; z < 32; ++z)
         w.rawSetBlock({x, 63, z}, Blocks::STONE.defaultState());
@@ -752,6 +822,7 @@ static void testLitematicPaletteParity() {
 }
 
 int main() {
+  testPassiveMotion();
   testProjectionFarmMobs();
   testChestPullUpdates(true);
   testChestPullUpdates(false);

@@ -60,7 +60,7 @@ void printItems(std::string_view label, Pos p,
 int run(int argc, char **argv) {
   if (argc < 2 || std::string_view(argv[1]) == "--help") {
     std::cout << "Usage: litematicWorld <file.litematic> [ticks=0] [--set "
-                 "tick x y z block]... [--max-grid-mib N]\n"
+                 "tick x y z block]... [--max-grid-mib N] [--mob-behaviors]\n"
               << "26.1 rules, other data versions warn without conversion.\n"
               << "All regions, enclosing chunks, Y=-64..319. Ticks 0..1000000.\n"
               << "Chunks and palettes: 256 MiB by default, excluding NBT and entities.\n"
@@ -72,12 +72,17 @@ int run(int argc, char **argv) {
                  "final state/inventories.\n";
     return argc < 2 ? 2 : 0;
   }
+  bool behaviors = false;
   int arg = 2, ticks = 0, maxGridMiB = 256;
   if (arg < argc && !std::string_view(argv[arg]).starts_with("--"))
     ticks = number(argv[arg++], 0, 1000000);
   std::vector<Input> inputs;
   while (arg < argc) {
     const std::string_view flag(argv[arg++]);
+    if (flag == "--mob-behaviors") {
+      behaviors = true;
+      continue;
+    }
     if (flag == "--max-grid-mib") {
       if (arg == argc)
         fail("expected --max-grid-mib N");
@@ -108,6 +113,7 @@ int run(int argc, char **argv) {
                   << ", continuing without DataFixer conversion.\n";
       });
   auto &world = snapshot.world;
+  world->simulateMobBehaviors = behaviors;
   const auto size = snapshot.size;
   const auto air = airState().id();
   for (const auto &in : inputs)

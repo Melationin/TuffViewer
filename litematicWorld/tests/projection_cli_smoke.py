@@ -87,7 +87,11 @@ def farm_fixture(name):
     cells = [1]*1024 + [0]*7168
     def mob(kind, x, z, **nbt):
         return dict(id=(8, "minecraft:"+kind), Pos=(9, (6, [x+.5, 1., z+.5])), **nbt)
-    if name == "eggs":
+    if name == "passive":
+        gravity = (9, (10, [dict(id=(8, "minecraft:gravity"), base=(6, -0.125))]))
+        es = [mob("pig", 4, 4, attributes=gravity),
+              mob("pig", 8, 4, attributes=gravity, NoGravity=(1, 1))]
+    elif name == "eggs":
         es = []
         for x in (4, 12, 20, 28):
             cells[1024 + 4*32 + x] = 3
@@ -113,7 +117,7 @@ def farm_fixture(name):
 
 def generate(directory):
     directory.mkdir(parents=True, exist_ok=True)
-    for name in ("dry", "wet", "eggs", "carts"):
+    for name in ("dry", "wet", "eggs", "carts", "passive"):
         write(directory/(name+".litematic"), farm_fixture(name))
     good = fixture()
     write(directory/"basic.litematic", good)
@@ -283,11 +287,16 @@ def test(exe, directory, bads, recipes):
     assert "container 13 21 -7 slot=0 item=minecraft:stone count=2" in out, out
     out = run("negative", 6, "--set", 0, 12, 21, -7, "redstone_block")
     assert "container 13 21 -7 slot=0 item=minecraft:stone count=2" in out
+    out = run("passive", 2)
+    assert "pos=4.500000,64.122500,4.500000" in out, out
+    assert "pos=8.500000,64.000000,4.500000" in out, out
     for name in ("dry", "wet"):
-        out = run(name, 100)
+        assert "type=iron_golem" not in run(name, 100)
+        out = run(name, 100, "--mob-behaviors")
         assert out.count("type=iron_golem") == 1, out
     assert "block minecraft:turtle_egg" in run("eggs", 0)
-    out = run("eggs", 312)
+    assert "block minecraft:turtle_egg" in run("eggs", 312)
+    out = run("eggs", 312, "--mob-behaviors")
     assert out.count("type=zombified_piglin") == 4 and "block minecraft:turtle_egg" not in out, out
     assert "vehicle=1" in run("passengers", 3)
     assert "containers=2" in run("hopper", 1)

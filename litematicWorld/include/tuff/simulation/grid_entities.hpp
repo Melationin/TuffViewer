@@ -25,6 +25,7 @@
 #include "tuff/simulation/shapes_core.hpp"
 #include "tuff/simulation/falling_block_core.hpp"
 #include "tuff/simulation/simple_entity_kernels.hpp"
+#include "tuff/simulation/living_motion.hpp"
 #include "tuff/world/block/block.hpp"
 #include "tuff/world/fluid/fluid.hpp"
 #include "tuff/world/item/item.hpp"
@@ -212,6 +213,10 @@ enum class GridMobKind {
 struct GridMob {
   GridMobKind kind{};
   bool noAi = false;
+  double gravity = 0.08;
+  float stepHeight = 0.6f;
+  float jumpStrength = 0.42f;
+  float waterMovementEfficiency = 0.0f;
   std::int64_t lastSlept = -999999, golemUntil = 0;
   std::vector<Pos> path;
   std::optional<Pos> target, egg;
@@ -343,27 +348,33 @@ struct GridEntity : GridRiding {
     e.kind = GridEntityKind::Mob;
     e.mob = std::make_unique<GridMob>();
     e.mob->kind = type;
-    e.width = 0.6;
-    e.height = 1.95;
-    e.eyeHeightVal = 1.74;
+    if (type == GridMobKind::IronGolem || type == GridMobKind::Mule)
+      e.mob->stepHeight = 1.0f;
+    if (type == GridMobKind::Mule)
+      e.mob->jumpStrength = 0.7f;
+    e.width = 0.6f;
+    e.height = 1.95f;
+    e.eyeHeightVal = 1.74f;
+    if (type == GridMobKind::ZombifiedPiglin)
+      e.eyeHeightVal = 1.79f;
     if (type == GridMobKind::Villager)
-      e.eyeHeightVal = 1.62;
+      e.eyeHeightVal = 1.62f;
     if (type == GridMobKind::IronGolem) {
-      e.width = 1.4;
-      e.height = 2.7;
-      e.eyeHeightVal = 2.295;
+      e.width = 1.4f;
+      e.height = 2.7f;
+      e.eyeHeightVal = 2.295f;
     }
     if (type == GridMobKind::Mule) {
-      e.width = 1.3964844;
-      e.height = 1.6;
-      e.eyeHeightVal = 1.52;
+      e.width = 1.3964844f;
+      e.height = 1.6f;
+      e.eyeHeightVal = 1.52f;
       // HorseInventoryMenu exposes saddle, body and 15 storage slots.
       // A mule has no usable body equipment slot.
       e.cargo.emplace(sim::ContainerKind::Chest, 17);
     }
     if (type == GridMobKind::Pig) {
-      e.width = e.height = 0.9;
-      e.eyeHeightVal = 0.765;
+      e.width = e.height = 0.9f;
+      e.eyeHeightVal = 0.765f;
     }
     e.setPos(pos);
     e.oldPosition = pos;
@@ -522,6 +533,7 @@ struct GridEntity : GridRiding {
   bool isPlayer() const noexcept { return false; }
   bool ignoresPistonPush() const noexcept { return false; }
   bool isNoGravity() const noexcept { return noGravity; }
+  float maxUpStep() const noexcept { return mob ? mob->stepHeight : 0.0f; }
 
   Aabb boundingBox() const noexcept { return cachedBox; }
   Vec3 eyePosition() const noexcept {
@@ -578,8 +590,8 @@ struct GridEntity : GridRiding {
 
   template <class W>
   Vec3 collideMovement(W &world, const Vec3 &movement) const {
-    return resolveEntityCollision(world, boundingBox(), movement, 0.0f,
-                                  onGround, {}, true);
+    return resolveEntityCollision(world, boundingBox(), movement,
+                                  maxUpStep(), onGround, {}, true);
   }
 
   template <class W>
@@ -635,7 +647,7 @@ struct GridEntity : GridRiding {
           return;
         if (world.getBlock(self.onPos(world, 0.2f)).is(Blocks::SLIME_BLOCK)) {
           if (self.deltaMovement.y < 0)
-            self.deltaMovement.y *= -0.8;
+            self.deltaMovement.y *= self.mob ? -1.0 : -0.8;
         } else {
           self.deltaMovement.y = 0.0;
         }
@@ -1041,13 +1053,50 @@ struct GridEntity : GridRiding {
     return sim::sampleFluids<false>(world, boundingBox())[lava].height;
   }
 
-  template <class W> void updateFluidInteraction(W &world) {
+  // Item travel reuses both depths from the same scan that applied the push.
+  template <class W>
+  FluidDepths updateFluidInteraction(W &world) {
     const auto fluids = sim::sampleFluids<true>(world, boundingBox());
     touchingWater = fluids[0].height > 0;
     if (touchingWater)
       fallDistance = 0;
     fluids[0].push(deltaMovement, 0.014);
     fluids[1].push(deltaMovement, world.fastLava() ? 0.007 : 0.0023333333333333335);
+    return {fluids[0].height, fluids[1].height};
+  }
+
+  // No movement input is generated here. Momentum, currents and collision
+  // responses also apply to mobs without a controller.
+  template <class W> void travelMob(W &world, FluidDepths depths) {
+    const double gravity = sim::living::gravity(mob->gravity, noGravity);
+    const bool falling = deltaMovement.y <= 0.0;
+    const double oldY = position.y;
+    if (depths.water > 0.0 || depths.lava > 0.0) {
+      if (depths.water > 0.0) {
+        const auto travel = sim::living::water(
+            onGround, 0.0f, mob->waterMovementEfficiency);
+        move(world, deltaMovement);
+        deltaMovement = travel.finish(deltaMovement, gravity, falling, false);
+      } else {
+        move(world, deltaMovement);
+        deltaMovement = sim::living::finishLava(
+            deltaMovement, gravity, falling, false,
+            depths.lava <= (eyeHeightVal < 0.4 ? 0.0 : 0.4));
+      }
+      sim::living::jumpOutOfFluid(
+          deltaMovement, horizontalCollision, position.y, oldY,
+          [&](double x, double y, double z) {
+            const auto box = boundingBox().move(x, y, z);
+            return world.noCollision(box) && !world.containsAnyLiquid(box);
+          });
+    } else {
+      const float friction = onGround
+          ? blockMetadata(world.getBlock(onPos(world, 0.500001f))).friction
+          : 1.0f;
+      const auto travel = sim::living::air(onGround, friction, 0.0f);
+      move(world, deltaMovement);
+      deltaMovement = travel.finish(deltaMovement, gravity);
+    }
   }
 
   template <class W> void tryToMergeItem(W &world, GridEntity &other) {
@@ -1088,9 +1137,10 @@ struct GridEntity : GridRiding {
       GridEntity &self;
       bool isItemEmpty() const noexcept { return self.itemStack.empty(); }
       void discard() { self.discard(); }
+      FluidDepths depths{};
       void baseTick() {
         ++self.tickCount;
-        self.updateFluidInteraction(w);
+        depths = self.updateFluidInteraction(w);
         if (self.position.y < static_cast<double>(w.minY() - 64))
           self.discard();
       }
@@ -1100,12 +1150,7 @@ struct GridEntity : GridRiding {
         self.oldPosition = self.position;
         return self.oldPosition;
       }
-      bool isInWaterAboveThreshold() const {
-        return self.fluidHeightFor(w, false) > 0.1;
-      }
-      bool isInLavaAboveThreshold() const {
-        return self.fluidHeightFor(w, true) > 0.1;
-      }
+      FluidDepths fluidDepths() const { return depths; }
       bool isNoGravity() const noexcept { return self.noGravity; }
       Vec3 &deltaMovement() noexcept { return self.deltaMovement; }
       bool refreshNoPhysics() {

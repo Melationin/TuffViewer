@@ -27,6 +27,12 @@ python3 litematicWorld/tests/projection_cli_smoke.py --generate build-projection
 - 输出包括容器与矿车内的物品、方块状态计数、实体位置和载具关系。平均 MSPT 包含输入与逐刻模拟，不包含导入和最后的输出。0 刻时显示 N/A。
 - 没有提取配方时仍能构建。此时命令行拒绝需要配方的投影，C++ 宿主可自行提供匹配器。
 
+## 生物运动
+
+Viewer 和命令行默认保留生物的动量、重力、地面摩擦、流体阻力与跨步。普通生物最大跨步为 0.6 格，铁傀儡与骡子为 1 格。物品不会跨步。支持导入 26.1 的 `attributes` 列表里 `gravity`、`step_height`、`jump_strength`、`water_movement_efficiency` 的基础值。标有 `NoGravity` 的生物仍可随惯性移动。标有 `NoAI` 的生物跳过自主移动阶段。
+
+命令行可附加 `--mob-behaviors`，C++ 可设置 `world.simulateMobBehaviors = true`，单独启用旧的村民召唤铁傀儡和僵尸踩蛋测试逻辑。宿主仍可显式调用 `ProjectionNavigation::moveTo`。这些简化行为只用于测试，寻路限四方向和 4096 节点，移动与破蛋时刻可能有差异。
+
 ## 区块范围与内存
 
 所有区域共用同一个世界。加载器用每个区域的 Position 和带正负号的 Size 计算整体外接框，不依赖 Metadata 中的尺寸、区域数或方块数。空气不会覆盖其他区域的实心方块，同位置的相同状态只装一次。不同非空气状态冲突、重复的方块实体或同种计划刻会报错。先安装全部方块，再恢复方块实体、矿车和乘客。最后分别按 SubTick 对所有区域的方块刻与流体刻做稳定排序。
@@ -43,7 +49,7 @@ python3 litematicWorld/tests/projection_cli_smoke.py --generate build-projection
 
 例如 `basic` 的 X 从 10 到 17，横跨区块边界 16，所以需要两列区块。即使投影尺寸相同，起点不同也可能改变加载数量。
 
-每段使用与完整世界 `BlockSection` 相同的 [BlockPalettedContainer](https://github.com/Melationin/TuffMC/blob/bfd4621c74549612dc0615f1484f2fa0041bf89a/include/tuff/world/chunk/paletted_container.hpp)。单值区段无需额外分配调色板页，混合区段使用 1、2、4、8 位索引，超过 256 种状态时转为 16 位直接存储。快照导入后压缩各段，运行中删除最后一个非默认方块时立即回收该段的页。区块元数据始终保留。
+每段使用与完整世界 `BlockSection` 相同的 [BlockPalettedContainer](https://github.com/Melationin/TuffMC/blob/3acd62634805d269555edf292c4cf98f72c2eb19/include/tuff/world/chunk/paletted_container.hpp)。单值区段无需额外分配调色板页，混合区段使用 1、2、4、8 位索引，超过 256 种状态时转为 16 位直接存储。快照导入后压缩各段，运行中删除最后一个非默认方块时立即回收该段的页。区块元数据始终保留。
 
 输出中的 `size` 表示原投影尺寸，`grid` 表示加载范围，`chunks` 是区块数，`chunk_origin` 是最小区块坐标。`chunk_bytes` 统计区块对象和调色板页的字节数，其中页占用单列为 `palette_bytes`。命令行默认给这两部分合计 256 MiB，可用 `--max-grid-mib 512` 调整。NBT、容器、实体、分配器管理开销和临时工作空间另计。
 
@@ -63,7 +69,7 @@ python3 litematicWorld/tests/projection_cli_smoke.py --generate build-projection
 | 矿车 | 普通、运输、漏斗、动力和 TNT 矿车，激活铁轨、探测铁轨、库存、燃料和引信 | 使用默认矿车行为。命令方块与刷怪笼矿车需要宿主回调，命令行不导入这两类车 |
 | 骑乘 | 上下车、换车、拒绝循环、嵌套乘客、座位同步和移除解绑 | 仅适用于已建模实体。命令行支持矿车及其嵌套矿车乘客，无真实玩家或网络同步 |
 | 载具容器 | Viewer 右键读写漏斗矿车、运输矿车、箱船、箱筏与驯服的成年带箱骡子，右键给动力矿车加燃料 | 创造式编辑，无背包扣费、骑乘操作、骡子装备编辑或完整船只驾驶 |
-| 生物 | 近期睡过的村民在僵尸威胁下尝试召唤铁傀儡，僵尸和僵尸猪灵寻找并踩碎海龟蛋，猪可由宿主指定目标绕障 | 只实现这些场景，支持成年个体、NoAI 和村民 last_slept。没有完整 Brain、睡眠、战斗或自然行为调度。地面寻路限四方向和 4096 节点，移动与破蛋时刻可能有差异 |
+| 生物 | 成年村民、僵尸、僵尸猪灵、铁傀儡、猪和带箱的驯服骡子。默认只模拟被动移动、流体推动和方块碰撞 | 不运行 Brain、目标选择、自然寻路或战斗。没有完整药水效果、装备修饰符和特殊生物移动 |
 
 ### 文件与世界边界
 
@@ -89,8 +95,8 @@ int main() {
 }
 ```
 
-已有的 `ProjectionWorld<X, Z>` 和 `FixedGridWorld<X, Z>` 保留编译期尺寸、连续数组与原构造方式。详见[共享 Tick 逻辑](https://github.com/Melationin/TuffMC/blob/bfd4621c74549612dc0615f1484f2fa0041bf89a/docs/simulation.md)。
+已有的 `ProjectionWorld<X, Z>` 和 `FixedGridWorld<X, Z>` 保留编译期尺寸、连续数组与原构造方式。详见[共享 Tick 逻辑](https://github.com/Melationin/TuffMC/blob/3acd62634805d269555edf292c4cf98f72c2eb19/docs/simulation.md)。
 
 用 `setContainerItem` 写入库存。如果直接修改容器的 `inv`，随后调用 `setContainerChanged(pos)` 通知监听者。自定义配方用 `setCraftingMatcher` 与 `setSmeltingMatcher`。如需命令方块或刷怪笼矿车，应显式设置 `cartCommand` 或 `cartSpawner`，缺少回调时执行该行为会报错。
 
-[命令行样例](tests/projection_cli_smoke.py)、[投影世界](tests/standalone_projection_world_test.cpp)、[发射器](tests/standalone_projection_dispense_test.cpp)和[配方](tests/standalone_projection_recipes_test.cpp)覆盖 C++ 行为回归。[区段差分测试](tests/standalone_projection_world_test.cpp)逐格对照完整世界区段的调色板，检查状态、位宽与页大小。可用上面的样例生成命令创建 dry、wet、eggs 和 carts 投影。前两个运行 100 刻检查铁傀儡，eggs 运行 312 刻检查四颗蛋，carts 用于 Viewer 交互。已与 Java 26.1 服务端对照这些场景的关键行为，未做整个投影逐刻等价验证。
+[命令行样例](tests/projection_cli_smoke.py)、[投影世界](tests/standalone_projection_world_test.cpp)、[发射器](tests/standalone_projection_dispense_test.cpp)和[配方](tests/standalone_projection_recipes_test.cpp)覆盖 C++ 行为回归。[区段差分测试](tests/standalone_projection_world_test.cpp)逐格对照完整世界区段的调色板，检查状态、位宽与页大小。可用上面的样例生成命令创建 dry、wet、eggs、passive 和 carts 投影。前两个运行 100 刻检查铁傀儡，eggs 运行 312 刻检查四颗蛋。默认不召唤或踩蛋，加上 `--mob-behaviors` 后再测旧行为。passive 运行 2 刻检查自定义重力，carts 用于 Viewer 交互。旧农场用例曾与 Java 26.1 服务端对照关键行为。本次被动物理使用 TUFF 完整世界和投影世界的同输入回归，未做原版服务端逐刻差分。

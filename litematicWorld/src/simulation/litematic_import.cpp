@@ -494,9 +494,26 @@ void Import::installData(const Region &r) {
     auto real = [](const Tag &v) {
       if (!(v.isFloat() || v.isDouble()) || !std::isfinite(v.asReal()) ||
           std::abs(v.asReal()) > 10000)
-        fail("invalid numeric cart field");
+        fail("invalid numeric entity field");
       return v.asReal();
     };
+    if (mob) {
+      for (const auto &attr : list(tag, "attributes")) {
+        const auto id = canonical(required(attr, "id", 8).asString());
+        const auto *base = attr.get("base");
+        if (!base)
+          continue;
+        if (id == "minecraft:gravity")
+          e.mob->gravity = std::clamp(real(*base), -1.0, 1.0);
+        else if (id == "minecraft:step_height")
+          e.mob->stepHeight = static_cast<float>(std::clamp(real(*base), 0.0, 10.0));
+        else if (id == "minecraft:jump_strength")
+          e.mob->jumpStrength = static_cast<float>(std::clamp(real(*base), 0.0, 32.0));
+        else if (id == "minecraft:water_movement_efficiency")
+          e.mob->waterMovementEfficiency =
+              static_cast<float>(std::clamp(real(*base), 0.0, 1.0));
+      }
+    }
     if (tag.get("FlippedRotation"))
       e.flipped =
           bounded(integer(tag, "FlippedRotation"), 0, 1, "FlippedRotation");

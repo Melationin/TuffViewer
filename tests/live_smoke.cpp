@@ -82,6 +82,18 @@ int wmain(int argc,wchar_t** argv) try {
     check(engine!=entities.end() && engine->x>11.5,"furnace cart moves after fuelling");
     std::cout<<"cart ray, worker, 5/27/17 slots, stale edits and fuel passed\n";
   }
+  {
+    LiveSession passive(path(L"passive.litematic"),{0,63,0},0);
+    passive.step(2);
+    LiveEntity mobs[2];
+    check(liveEntities(passive.get(),mobs,2)==2 &&
+          mobs[0].y==64.0+0.125*0.98f && mobs[1].y==64.0,
+          "passive mob gravity and NoGravity");
+    LiveSession farm(path(L"dry.litematic"),{0,63,0},0);
+    farm.step(100);
+    check(farm.info().entities==4,"passive villagers do not summon golems");
+    std::cout<<"passive physics and disabled farm behaviors passed\n";
+  }
   const Cell origin{-4,63,-4};
   std::string notice;
   LiveSession sim(path(L"basic.litematic"),origin,0,&notice);

@@ -1333,8 +1333,8 @@ public:
     GridEntity *raw = ptr.get();
     entities_.push_back(std::move(ptr));
     activeEntities_.add(raw->id, raw);
-    if (raw->mob)
-      navigatingMobs_.push_back(raw);
+    if (raw->mob && raw->mob->target)
+      trackNavigation(*raw);
     // Unconfigured columns already default to Ticking.
     entitySpatial_.addEntity(*raw, entitySectionKey(raw->position));
     syncHopperSpace(*raw, true);
@@ -1446,6 +1446,15 @@ public:
       return scratch;
     }
     return collisionShape(state);
+  }
+
+  [[nodiscard]] bool containsAnyLiquid(const Aabb &box) const {
+    for (int y = collisionFloorToInt(box.minY); y < box.maxY; ++y)
+      for (int x = collisionFloorToInt(box.minX); x < box.maxX; ++x)
+        for (int z = collisionFloorToInt(box.minZ); z < box.maxZ; ++z)
+          if (blockStateHasFluid(getBlock({x, y, z}).id()))
+            return true;
+    return false;
   }
 
   [[nodiscard]] bool noCollision(const Aabb &box) const {
@@ -2001,10 +2010,33 @@ public:
   GridRandom random;
   bool mobGriefing = true;
 
+  // Optional legacy farm controllers. A passive mob still travels, unlike
+  // an entity explicitly tagged NoAI.
+  bool simulateMobBehaviors = false;
+
+  // Passive mobs need no path invalidation on block changes.
+  void trackNavigation(GridEntity &e) {
+    if (e.owner == this &&
+        std::find(navigatingMobs_.begin(), navigatingMobs_.end(), &e) ==
+            navigatingMobs_.end())
+      navigatingMobs_.push_back(&e);
+  }
+
   void tickProjectionMob(GridEntity &e) {
-    if (!e.mob->noAi && e.mob->kind == GridMobKind::Villager)
-      ProjectionGolem::tick(*this, e);
-    ProjectionNavigation::tick(*this, e);
+    auto &mob = *e.mob;
+    const auto depths = e.updateFluidInteraction(*this);
+    sim::living::trimMotion(e.deltaMovement, false);
+    if (!mob.noAi && !e.getVehicle()) {
+      if (simulateMobBehaviors && mob.kind == GridMobKind::Villager)
+        ProjectionGolem::tick(*this, e);
+      if (simulateMobBehaviors || mob.target)
+        ProjectionNavigation::tick(*this, e);
+      e.travelMob(*this, depths);
+      if (e.horizontalCollision && mob.target && !mob.egg)
+        mob.delayed = true;
+    }
+    e.applyEffectsFromBlocks(*this);
+    e.firstTick = false;
   }
   std::optional<Direction> pistonNoClip;
   std::function<void(const BlockEvent &)> blockEventAcceptedObserver;

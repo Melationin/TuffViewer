@@ -24,7 +24,7 @@ cmake --install build-no-oidn --component Viewer --prefix build-no-oidn/portable
 
 ## TUFF 模拟预览
 
-本分支的 [litematicWorld](../litematicWorld/README.md) 在本仓库内维护，使用 [TuffMC 的共享模拟内核](https://github.com/Melationin/TuffMC/tree/bfd4621c74549612dc0615f1484f2fa0041bf89a)。CMake 自动检出该提交。已有该版本的本地源码时可指定 `-DTUFFMC_SOURCE_DIR=F:/source/TuffMC`。请使用同一次构建的查看器与 TuffLive.dll。
+本分支的 [litematicWorld](../litematicWorld/README.md) 在本仓库内维护，使用 [TuffMC 的共享模拟内核](https://github.com/Melationin/TuffMC/tree/3acd62634805d269555edf292c4cf98f72c2eb19)。CMake 自动检出该提交。已有该版本的本地源码时可指定 `-DTUFFMC_SOURCE_DIR=F:/source/TuffMC`。请使用同一次构建的查看器与 TuffLive.dll。
 
 以下命令使用 Python 3.10+ 运行测试。默认无需游戏资源，内置合成和烧炼配方需按下文单独启用。
 

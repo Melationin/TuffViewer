@@ -1,6 +1,8 @@
 Tuff 投影查看器  |  Windows x64
 
 运行 tuff_viewer.exe，拖入 .litematic、.schem 或 .nbt 即可查看。
+打开 .litematic 后按 F4 进入模拟预览。请保留同一版本的 TuffLive.dll。
+加载时若有仅显示外观的方块，预览会提示数量。详情见 docs/Viewer.md。
 需要支持 Vulkan 1.3 的显卡和驱动。请保留 shaders 和 fallback-4x4.zip。
 两个版本都支持光线追踪和 PNG 导出。
   with-oidn 包含神经网络降噪，请同时保留 oidn 目录。

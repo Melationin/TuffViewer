@@ -84,6 +84,26 @@ int wmain(int argc,wchar_t** argv) try {
   }
   {
     LiveSession passive(path(L"passive.litematic"),{0,63,0},0);
+    // Look west at one pig, with the second behind the camera.
+    std::unique_ptr<Projection> preview;
+    passive.refresh(src,preview);
+    Camera side;
+    side.pose={6.5,64.5,4.5,3.14159265f,0};
+    side.fov=44;
+    auto* pixels=preview->draw(side,640,360,false,Quality{},false);
+    std::vector<uint8_t> pig(pixels,pixels+640*360*4);
+    Quality background;
+    background.entities=false;
+    pixels=preview->draw(side,640,360,false,background,false);
+    int first=-1,last=-1;
+    for(int y=0;y<360;++y) {
+      int start=y*640*4;
+      if(std::equal(pig.begin()+start,pig.begin()+start+640*4,pixels+start)) continue;
+      if(first<0) first=y;
+      else check(last==y-1,"pig body disconnected from legs");
+      last=y;
+    }
+    check(last-first>100,"pig visible from side");
     passive.step(2);
     LiveEntity mobs[2];
     check(liveEntities(passive.get(),mobs,2)==2 &&
@@ -93,6 +113,72 @@ int wmain(int argc,wchar_t** argv) try {
     farm.step(100);
     check(farm.info().entities==4,"passive villagers do not summon golems");
     std::cout<<"passive physics and disabled farm behaviors passed\n";
+  }
+  {
+    LiveSession push(path(L"piston.litematic"),{0,0,0},0);
+    std::unique_ptr<Projection> scene;
+    push.refresh(src,scene);
+    push.set({2,1,3},"redstone_block");
+    push.step(1);
+    push.refresh(src,scene);
+    LiveMovingBlock parts[4];
+    check(push.entities().empty() && push.movingCount()==2 &&
+          liveMovingBlocks(push.get(),parts,4)==2 && parts[0].dx==-.5f && parts[1].dx==-.5f,
+          "piston head and load halfway east");
+    Camera side;
+    side.pose={4,2,-2,1.57079633f,-.08f};
+    side.fov=32;
+    auto* px=scene->draw(side,640,360,false,Quality{},false);
+    std::vector<uint8_t> visible(px,px+640*360*4);
+    push.setPistons(false);
+    push.refresh(src,scene);
+    px=scene->draw(side,640,360,false,Quality{},false);
+    check(push.movingCount()==0 && !std::equal(visible.begin(),visible.end(),px),"hide moving blocks");
+    push.setPistons(true);
+    push.step(2);
+    push.refresh(src,scene);
+    check(push.movingCount()==0,"settled load");
+    push.set({2,1,3},"air");
+    push.step(1);
+    push.refresh(src,scene);
+    check(push.movingCount()==2,"retracting head and base");
+    std::cout<<"pig silhouette and piston movement passed\n";
+  }
+  {
+    std::string warning;
+    LiveSession preview(path(L"preview.litematic"),{-4,63,-4},0,&warning);
+    check(!warning.empty() && preview.info().entities==2,"static preview notice and carts");
+    std::unique_ptr<Projection> scene;
+    preview.refresh(src,scene);
+    Camera cam;
+    cam.pose={0,65,6,-1.57079633f,-.08f};
+    cam.fov=45;
+    auto pixels=[&](bool entities) {
+      Quality quality;
+      quality.entities=entities;
+      quality.signs=false;
+      const auto* p=scene->draw(cam,800,480,false,quality,false);
+      return std::vector<uint8_t>(p,p+800*480*4);
+    };
+    const auto initial=pixels(false);
+    check(scene->stats.entityTriangles>0 && initial!=pixels(true),"fixed blocks and carts have independent visibility");
+    preview.step(12);
+    preview.refresh(src,scene);
+    check(initial==pixels(false),"static block models changed while carts ticked");
+    preview.set({2,64,-1},"redstone_block");
+    preview.step(1);
+    preview.refresh(src,scene);
+    check(preview.inspect({1,64,-1}).find("lit=true")!=std::string::npos,"lamp next to static blocks");
+    const auto before=pixels(false);
+    preview.set({-3,64,-1},"air");
+    preview.refresh(src,scene);
+    const auto removed=pixels(false);
+    check(before!=removed,"stale banner after removal");
+    preview.set({-3,64,-1},"red_banner[rotation=0]");
+    preview.refresh(src,scene);
+    const auto plain=pixels(false);
+    check(plain!=removed && plain!=before,"replaced banner reused imported pattern");
+    std::cout<<"static preview, decoration lifecycle, cart ticks and adjacent redstone passed\n";
   }
   const Cell origin{-4,63,-4};
   std::string notice;
@@ -423,7 +509,12 @@ int wmain(int argc,wchar_t** argv) try {
     check(scene.get()==initialScene,"world eater keeps GPU across model changes");
     check(scene->draw(view,1600,900,false,Quality{},false)!=nullptr,"W1 updated render");
     if(noWall) {
+      check(eater.movingCount()>0 && scene->stats.entityTriangles>931*12,"W1 moving blocks rendered");
+      eater.setPistons(false);
+      eater.refresh(src,scene);
+      scene->draw(view,1600,900,false,Quality{},false);
       check(scene->entityCount==931 && scene->stats.entityTriangles==931*12,"all TNT cube faces submitted");
+      eater.setPistons(true);
       // Three ticks later the top row is between flashes. Use the same GPU
       // scene for the new transforms and the updated piston positions.
       auto* resident=scene.get();

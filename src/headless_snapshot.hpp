@@ -117,7 +117,7 @@ class GpuRaymarch {
   bool replaceVoxels(const RaymarchWorldData& world, std::string& error);
   // Only for live scenes whose meshes and texture atlas have already been uploaded.
   bool replaceInstances(const std::vector<EntityInstanceGpu>& instances,
-                        std::vector<EntityDrawBatch> batches, std::string& error);
+                        std::vector<EntityDrawBatch> batches, uint32_t fixedBatches, std::string& error);
   // Pass pixels for a single-band preview. RGBA remains valid until the next draw.
   // Without pixels the view is streamed to its PNG file.
   bool draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,

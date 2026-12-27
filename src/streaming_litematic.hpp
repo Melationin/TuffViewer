@@ -15,7 +15,7 @@ namespace tuff::vkc {
 
 struct StreamingLitematicMeta {
   std::string name;
-  std::vector<SchematicSign> signs;
+  std::vector<SchematicBlockDetail> signs;
   std::vector<SchematicEntity> entities;
   int32_t minX = 0;
   int32_t minY = 0;

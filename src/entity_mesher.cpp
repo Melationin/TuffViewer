@@ -408,7 +408,7 @@ struct MeshBuilder {
                 float inflate,
                 float u, float v,
                 float texW, float texH,
-                bool mirror = false) {
+                bool mirror = false, glm::mat3 parent = glm::mat3(1.0f)) {
     const float x0 = boxOrigin.x - inflate;
     const float y0 = boxOrigin.y - inflate;
     const float z0 = boxOrigin.z - inflate;
@@ -416,7 +416,7 @@ struct MeshBuilder {
     const float y1 = boxOrigin.y + boxSize.y + inflate;
     const float z1 = boxOrigin.z + boxSize.z + inflate;
 
-    glm::mat3 rot(1.0f);
+    glm::mat3 rot(parent);
     if (rotDeg.z != 0.0f) rot = rot * glm::mat3(glm::rotate(glm::mat4(1.0f), rotDeg.z * kDegToRad, glm::vec3(0, 0, 1)));
     if (rotDeg.y != 0.0f) rot = rot * glm::mat3(glm::rotate(glm::mat4(1.0f), rotDeg.y * kDegToRad, glm::vec3(0, 1, 0)));
     if (rotDeg.x != 0.0f) rot = rot * glm::mat3(glm::rotate(glm::mat4(1.0f), rotDeg.x * kDegToRad, glm::vec3(1, 0, 0)));
@@ -998,18 +998,90 @@ uint32_t buildItemFrameBackTpl(TemplateLibrary& lib) {
 }
 
 // Common additional vanilla entities
-uint32_t buildQuadrupedTpl(TemplateLibrary& lib, const std::string& key,
-                           glm::vec3 headBox, glm::vec3 headPiv, glm::vec2 headUv,
-                           glm::vec3 bodyBox, glm::vec3 bodyPiv, glm::vec2 bodyUv,
-                           glm::vec3 legBox, float legX, float legZ0, float legZ1, float legY, glm::vec2 legUv,
-                           float texW, float texH) {
-  return lib.getOrBuild(key, [=](MeshBuilder& mb) {
-    mb.addMcBox(headPiv, {0, 0, 0}, {-headBox.x * 0.5f, -headBox.y * 0.5f, -headBox.z}, headBox, 0.0f, headUv.x, headUv.y, texW, texH);
-    mb.addMcBox(bodyPiv, {90, 0, 0}, {-bodyBox.x * 0.5f, -bodyBox.y * 0.5f, -bodyBox.z * 0.5f}, bodyBox, 0.0f, bodyUv.x, bodyUv.y, texW, texH);
-    mb.addMcBox({-legX, legY, legZ0}, {0, 0, 0}, {-legBox.x * 0.5f, 0, -legBox.z * 0.5f}, legBox, 0.0f, legUv.x, legUv.y, texW, texH);
-    mb.addMcBox({ legX, legY, legZ0}, {0, 0, 0}, {-legBox.x * 0.5f, 0, -legBox.z * 0.5f}, legBox, 0.0f, legUv.x, legUv.y, texW, texH);
-    mb.addMcBox({-legX, legY, legZ1}, {0, 0, 0}, {-legBox.x * 0.5f, 0, -legBox.z * 0.5f}, legBox, 0.0f, legUv.x, legUv.y, texW, texH);
-    mb.addMcBox({ legX, legY, legZ1}, {0, 0, 0}, {-legBox.x * 0.5f, 0, -legBox.z * 0.5f}, legBox, 0.0f, legUv.x, legUv.y, texW, texH);
+// ModelPart origins are local to the pivot *before* rotation. In particular
+// the quadruped torso is not centered at its 90-degree joint.
+enum class Coat { Temperate, Cold, Warm };
+
+uint32_t pigMesh(TemplateLibrary& lib, bool baby, bool cold) {
+  return lib.getOrBuild(baby ? "pig_baby" : cold ? "pig_cold" : "pig", [=](MeshBuilder& m) {
+    if (baby) {
+      m.addMcBox({0,19,.5f}, {}, {-3.5f,-3,-4.5f}, {7,6,9}, 0, 0,0,32,32);
+      m.addMcBox({0,19,-2}, {}, {-3.5f,-5,-5}, {7,6,6}, .025f, 0,15,32,32);
+      m.addMcBox({0,19,-2}, {}, {-1.5f,-1.975f,-6}, {3,2,1}, .015f, 6,27,32,32);
+      for (float x : {-2.5f,2.5f})
+        for (float z : {-3.f,4.f})
+          m.addMcBox({x,22,z}, {}, {-1,0,-1}, {2,2,2}, 0, x<0?23:0,z<0?0:4,32,32);
+      return;
+    }
+    m.addMcBox({0,12,-6}, {}, {-4,-4,-8}, {8,8,8}, 0, 0,0,64,64);
+    m.addMcBox({0,12,-6}, {}, {-2,0,-9}, {4,3,1}, 0, 16,16,64,64);
+    m.addMcBox({0,11,2}, {90,0,0}, {-5,-10,-7}, {10,16,8}, 0, 28,8,64,64);
+    if (cold)
+      m.addMcBox({0,11,2}, {90,0,0}, {-5,-10,-7}, {10,16,8}, .5f, 28,32,64,64);
+    for (float x : {-3.f,3.f})
+      for (float z : {-5.f,7.f})
+        m.addMcBox({x,18,z}, {}, {-2,0,-2}, {4,6,4}, 0, 0,16,64,64,x>0);
+  });
+}
+
+uint32_t cowMesh(TemplateLibrary& lib, bool baby, Coat coat) {
+  const bool cold=coat==Coat::Cold, warm=coat==Coat::Warm;
+  return lib.getOrBuild(baby ? "calf" : cold ? "cow_cold" : warm ? "cow_warm" : "cow",
+                        [=](MeshBuilder& m) {
+    if (baby) {
+      const glm::vec3 head{0,13.569f,-5.1667f};
+      m.addMcBox(head, {}, {-3,-4.569f,-4.8333f}, {6,6,5}, 0, 0,18,64,64);
+      m.addMcBox(head, {}, {3,-5.569f,-3.8333f}, {1,2,1}, 0, 8,29,64,64);
+      m.addMcBox(head, {}, {-4,-5.569f,-3.8333f}, {1,2,1}, 0, 4,29,64,64,true);
+      m.addMcBox(head, {}, {-2,-1.569f,-5.8333f}, {4,3,1}, 0, 12,29,64,64);
+      m.addMcBox({3,19,-5}, {}, {-7,-7,-1}, {8,6,12}, 0, 0,0,64,64);
+      for (float x : {-2.5f,2.5f})
+        for (float z : {-3.5f,3.5f})
+          m.addMcBox({x,18,z}, {}, {-1.5f,0,-1.5f}, {3,6,3}, 0, x<0?22:34,z<0?18:27,64,64);
+      return;
+    }
+    const glm::vec3 head{0,4,-8};
+    m.addMcBox(head, {}, {-4,-4,-6}, {8,8,6}, 0, 0,0,64,64);
+    m.addMcBox(head, {}, {-3,1,-7}, {6,3,1}, 0, cold?9:1,33,64,64);
+    m.addMcBox({0,5,2}, {90,0,0}, {-6,-10,-7}, {12,18,10}, 0, 18,4,64,64);
+    m.addMcBox({0,5,2}, {90,0,0}, {-2,2,-8}, {4,6,1}, 0, 52,0,64,64);
+    if (cold) {
+      m.addMcBox({0,5,2}, {90,0,0}, {-6,-10,-7}, {12,18,10}, .5f, 20,32,64,64);
+      m.addMcBox(head+glm::vec3(-4.5f,-2.5f,-3.5f), {90,0,0}, {-1.5f,-4.5f,-.5f}, {2,6,2}, 0, 0,40,64,64);
+      m.addMcBox(head+glm::vec3(5.5f,-2.5f,-5), {90,0,0}, {-1.5f,-3,-.5f}, {2,6,2}, 0, 0,32,64,64);
+    } else if (warm) {
+      for (float x : {-8.f,4.f}) {
+        m.addMcBox(head, {}, {x,-3,-5}, {4,2,2}, 0, 27,0,64,64);
+        m.addMcBox(head, {}, {x<0?x:x+2,-5,-5}, {2,2,2}, 0, 39,0,64,64);
+      }
+    } else {
+      for (float x : {-5.f,4.f})
+        m.addMcBox(head, {}, {x,-5,-5}, {1,3,1}, 0, 22,0,64,64);
+    }
+    for (float x : {-4.f,4.f})
+      for (float z : {-5.f,7.f})
+        m.addMcBox({x,12,z}, {}, {-2,0,-2}, {4,12,4}, 0, 0,16,64,64,x>0);
+  });
+}
+
+uint32_t sheepMesh(TemplateLibrary& lib, bool baby, bool wool) {
+  return lib.getOrBuild(baby ? "lamb" : wool ? "sheep_wool" : "sheep", [=](MeshBuilder& m) {
+    if (baby) {
+      m.addMcBox({0,17,.5f}, {}, {-3,-2,-4.5f}, {6,4,9}, 0, 0,10,64,32);
+      m.addMcBox({0,15.5f,-2.5f}, {}, {-2.5f,-4.5f,-3.5f}, {5,5,5}, 0, 0,0,64,32);
+      for (float x : {-2.f,2.f})
+        for (float z : {-2.f,3.f})
+          m.addMcBox({x,19,z}, {}, {-1,0,-1}, {2,5,2}, 0,
+                     x>0?24:z<0?8:0,x<0?23:z<0?5:12,64,32);
+      return;
+    }
+    m.addMcBox({0,6,-8}, {}, {-3,-4,wool?-4.f:-6.f}, {6,6,wool?6.f:8.f},
+               wool?.6f:0, 0,0,64,32);
+    m.addMcBox({0,5,2}, {90,0,0}, {-4,-10,-7}, {8,16,6}, wool?1.75f:0, 28,8,64,32);
+    for (float x : {-3.f,3.f})
+      for (float z : {-5.f,7.f})
+        m.addMcBox({x,12,z}, {}, {-2,0,-2}, {4,wool?6.f:12.f,4},
+                   wool?.5f:0, 0,16,64,32,!wool && x<0);
   });
 }
 
@@ -1080,6 +1152,7 @@ struct alignas(16) PendingInstance {
   EntityInstanceGpu gpu{};
   uint32_t templateId = 0;
   uint32_t source = 0;
+  enum Group { Entity, Block, Sign } group = Entity;
 };
 
 // ============================================================================
@@ -1384,6 +1457,13 @@ bool isSignBlockShortName(std::string_view shortName) noexcept {
          shortName.ends_with("_sign");
 }
 
+bool isInstancedBlock(std::string_view name) {
+  return isSignBlockShortName(name) || name.ends_with("_banner") ||
+         name.ends_with("_skull") || (name.ends_with("_head") && name!="piston_head") ||
+         name=="bell" || name=="decorated_pot" || name=="conduit" ||
+         name=="end_portal" || name=="end_gateway";
+}
+
 // Helper: textured box in local sign coordinates (relative to block center (0.5, 0.5, 0.5))
 // using explicit per-face normalized UV rectangles [u0, v0, u1, v1].
 void addTexturedBoxUv(MeshBuilder& mb, const glm::vec3& mn, const glm::vec3& mx,
@@ -1483,6 +1563,26 @@ uint64_t packBlockPosKey(int32_t x, int32_t y, int32_t z) noexcept {
   return (ux << 42u) | (uy << 21u) | uz;
 }
 
+#include "block_entity_models.hpp"
+
+// Keep pre-interning and draw-time lookup identical. A cart carries a
+// block state even when the corresponding inventory item is a flat sprite.
+uint16_t cartDisplayState(ModelBaker& baker, const SchematicEntity& e, std::string_view id) {
+  if (e.cartModel) return *e.cartModel;
+  if (!e.blockStateName.empty()) return baker.internBlockState(e.blockStateName,e.cartDisplayProperties);
+  if (id=="hopper_minecart")
+    return baker.internBlockState("minecraft:hopper",{{"facing","down"},{"enabled","true"}});
+  if (id=="chest_minecart")
+    return baker.internBlockState("minecraft:chest",{{"facing","north"},{"type","single"},{"waterlogged","false"}});
+  if (id=="furnace_minecart")
+    return baker.internBlockState("minecraft:furnace",{{"facing","north"},{"lit",e.cartHasFuel?"true":"false"}});
+  if (id=="command_block_minecart")
+    return baker.internBlockState("minecraft:command_block",{{"conditional","false"},{"facing","north"}});
+  if (id=="spawner_minecart") return baker.internBlockState("minecraft:spawner");
+  if (id=="tnt_minecart") return baker.internBlockState("minecraft:tnt",{{"unstable","false"}});
+  return 0;
+}
+
 } // namespace
 
 void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, ModelBaker& baker) {
@@ -1505,18 +1605,10 @@ void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, Mo
       tryInternItemBlock(e.itemId);
     } else if (shortId == "block_display" || shortId == "falling_block") {
       if (!e.blockStateName.empty()) baker.internBlockState(e.blockStateName, {});
-    } else if (shortId == "tnt" || shortId == "tnt_minecart") {
+    } else if (shortId == "tnt") {
       baker.internBlockState("minecraft:tnt", {});
-    } else if (shortId == "chest_minecart") {
-      baker.internBlockState("minecraft:chest", {});
-    } else if (shortId == "hopper_minecart") {
-      baker.internBlockState("minecraft:hopper", {});
-    } else if (shortId == "furnace_minecart") {
-      baker.internBlockState("minecraft:furnace", {});
-    } else if (shortId == "command_block_minecart") {
-      baker.internBlockState("minecraft:command_block", {});
-    } else if (shortId == "spawner_minecart") {
-      baker.internBlockState("minecraft:spawner", {});
+    } else if (shortId.ends_with("minecart")) {
+      cartDisplayState(baker,e,shortId);
     }
     for (const auto& h : e.handItems) {
       tryInternItemBlock(h);
@@ -1527,10 +1619,14 @@ void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, Mo
   }
 }
 
-bool hasAnyInternedSignState(const ModelBaker& baker) {
+bool needsFixedModel(std::string_view name) {
+  return isInstancedBlock(name) && !isSignBlockShortName(name);
+}
+
+bool hasAnyInstancedBlock(const ModelBaker& baker) {
   const uint32_t n = baker.internedStateCount();
   for (uint32_t sid = 1u; sid < n; ++sid) {
-    if (isSignBlockShortName(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
+    if (isInstancedBlock(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
       return true;
     }
   }
@@ -1539,7 +1635,7 @@ bool hasAnyInternedSignState(const ModelBaker& baker) {
 
 EntityRenderScene buildEntityRenderScene(
     const std::vector<SchematicEntity>& entities,
-    const std::vector<SchematicSign>& signs,
+    const std::vector<SchematicBlockDetail>& signs,
     const RaymarchWorldData& rmWorld,
     ModelBaker& baker,
     const AssetPack& assets,
@@ -1554,8 +1650,8 @@ EntityRenderScene buildEntityRenderScene(
   scene.originY = originY;
   scene.originZ = originZ;
   scene.parsedEntityCount = static_cast<uint32_t>(entities.size());
-  const bool anySignStates = !instanceSources && hasAnyInternedSignState(baker);
-  if (entities.empty() && signs.empty() && !anySignStates) {
+  const bool anyDetailStates = !instanceSources && hasAnyInstancedBlock(baker);
+  if (entities.empty() && signs.empty() && !anyDetailStates) {
     return scene;
   }
 
@@ -1564,6 +1660,7 @@ EntityRenderScene buildEntityRenderScene(
   std::vector<PendingInstance> pending;
   pending.reserve(entities.size() * 2u);
 
+  std::unordered_map<std::string,TexSlice> bannerCache;
   uint32_t source = 0;
   auto emitEntityInst = [&](uint32_t tplId, const glm::mat4& modelMat, const TexSlice& tex,
                             uint32_t tint = 0xFFFFFFFFu, uint32_t flags = 0u) {
@@ -1691,6 +1788,17 @@ EntityRenderScene buildEntityRenderScene(
     const glm::mat4 baseTrans = glm::translate(glm::mat4(1.0f), posRel);
     const glm::mat4 yawRot = glm::rotate(glm::mat4(1.0f), (180.0f - e.yaw) * kDegToRad, glm::vec3(0, 1, 0));
     const glm::mat4 mobMat = baseTrans * yawRot;
+    if (e.detailState) {
+      emitBlockDetail(stripNamespace(baker.blockNameOf(e.detailState)),
+          baker.stateDescriptionOf(e.detailState),posRel,
+          e.decoration ? &signs.at(*e.decoration) : nullptr,atlas,lib,bannerCache,emitEntityInst);
+      continue;
+    }
+    if (e.movingState) {
+      for (const auto& part : lib.getOrBuildBlockStateParts(e.movingState, assets))
+        emitBlockInst(part.templateId, baseTrans, part.blockTexLayer);
+      continue;
+    }
 
     if (shortId == "item_frame" || shortId == "glow_item_frame") {
       const bool isGlow = (shortId == "glow_item_frame");
@@ -1939,16 +2047,16 @@ EntityRenderScene buildEntityRenderScene(
           "assets/minecraft/textures/entity/minecart/minecart.png",
           "assets/minecraft/textures/entity/minecart.png"}, 120, 120, 125);
       emitEntityInst(buildMinecartTpl(lib), mobMat, tex);
-      std::string cargo;
-      if (shortId == "chest_minecart") cargo = "minecraft:chest";
-      else if (shortId == "hopper_minecart") cargo = "minecraft:hopper";
-      else if (shortId == "tnt_minecart") cargo = "minecraft:tnt";
-      else if (shortId == "furnace_minecart") cargo = "minecraft:furnace";
-      else if (shortId == "command_block_minecart") cargo = "minecraft:command_block";
-      else if (shortId == "spawner_minecart") cargo = "minecraft:spawner";
-      if (!cargo.empty()) {
-        const glm::mat4 cm = mobMat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.58f, 0.0f));
-        emitItemAt(cargo, cm, 0.75f, 0u);
+      if (const auto sid=cartDisplayState(baker,e,shortId); sid && sid<assets.blockInfos.size()) {
+        // AbstractMinecartRenderer translates the cart origin up 6/16,
+        // then scales its block by 3/4. Our block meshes are already centered.
+        const int offset=e.cartDisplayOffset.value_or(shortId=="hopper_minecart" ? 1 :
+                                                      shortId=="chest_minecart" ? 8 : 6);
+        auto cm=glm::translate(mobMat,glm::vec3(0,(6.f+.75f*offset)/16.f,0));
+        cm=glm::rotate(cm,90.f*kDegToRad,glm::vec3(0,1,0));
+        cm=glm::scale(cm,glm::vec3(.75f));
+        for (const auto& part : lib.getOrBuildBlockStateParts(sid,assets))
+          emitBlockInst(part.templateId,cm,part.blockTexLayer);
       }
       continue;
     }
@@ -1962,35 +2070,36 @@ EntityRenderScene buildEntityRenderScene(
       continue;
     }
 
-    if (shortId == "cow" || shortId == "mooshroom") {
-      const TexSlice tex = atlas.loadFirstAvailable({
-          "assets/minecraft/textures/entity/cow/cow_temperate.png",
-          "assets/minecraft/textures/entity/cow/cow.png"}, 100, 75, 55);
-      const uint32_t tpl = buildQuadrupedTpl(lib, "cow", {8,8,6}, {0,4,-8}, {0,0},
-                                             {12,18,10}, {0,5,2}, {18,4},
-                                             {4,12,4}, 4.0f, 7.0f, -6.0f, 12.0f, {0,16}, 64, 64);
-      emitEntityInst(tpl, e.isBaby ? (mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.55f))) : mobMat, tex);
-      continue;
-    }
-
-    if (shortId == "pig") {
-      const TexSlice tex = atlas.loadFirstAvailable({
-          "assets/minecraft/textures/entity/pig/pig_temperate.png",
-          "assets/minecraft/textures/entity/pig/pig.png"}, 235, 165, 175);
-      const uint32_t tpl = buildQuadrupedTpl(lib, "pig", {8,8,8}, {0,12,-6}, {0,0},
-                                             {10,16,8}, {0,11,2}, {28,8},
-                                             {4,6,4}, 3.0f, 7.0f, -5.0f, 18.0f, {0,16}, 64, 64);
-      emitEntityInst(tpl, e.isBaby ? (mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.55f))) : mobMat, tex);
+    if (shortId == "cow" || shortId == "mooshroom" || shortId == "pig") {
+      const bool pig = shortId == "pig";
+      const auto variant = stripNamespace(e.variantStr);
+      const Coat coat = variant=="cold" ? Coat::Cold : variant=="warm" ? Coat::Warm : Coat::Temperate;
+      const std::string root = pig ? "assets/minecraft/textures/entity/pig/pig"
+                                   : "assets/minecraft/textures/entity/cow/cow";
+      const std::string skin = shortId=="mooshroom"
+          ? std::string("assets/minecraft/textures/entity/cow/mooshroom_")+(variant=="brown"?"brown":"red")
+          : root+(coat==Coat::Cold?"_cold":coat==Coat::Warm?"_warm":"_temperate");
+      auto tex = atlas.loadFirstAvailable({skin+(e.isBaby?"_baby.png":".png"),
+                                           root+"_temperate.png", root+".png"}, 160,110,95);
+      emitEntityInst(pig ? pigMesh(lib,e.isBaby,coat==Coat::Cold) : cowMesh(lib,e.isBaby,coat),mobMat,tex);
       continue;
     }
 
     if (shortId == "sheep") {
-      const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/sheep/sheep.png", 230, 225, 220);
-      const uint32_t tpl = buildQuadrupedTpl(lib, "sheep", {6,6,8}, {0,6,-8}, {0,0},
-                                             {8,16,6}, {0,5,2}, {28,8},
-                                             {4,12,4}, 3.0f, 7.0f, -5.0f, 12.0f, {0,16}, 64, 32);
-      const glm::mat4 sm = e.isBaby ? (mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(0.55f))) : mobMat;
-      emitEntityInst(tpl, sm, tex);
+      const std::string root="assets/minecraft/textures/entity/sheep/sheep";
+      const std::string suffix=e.isBaby?"_baby.png":".png";
+      const auto base=sheepMesh(lib,e.isBaby,false);
+      emitEntityInst(base,mobMat,atlas.loadFromJar(root+suffix,230,225,220));
+      // ColorLerper.Type.SHEEP uses 0.75 brightness except for white.
+      const auto dye = dyeColorRgba(e.collarColor);
+      const uint32_t tint = e.collarColor>0
+          ? packRgba8((dye&255u)*3/4, ((dye>>8)&255u)*3/4, ((dye>>16)&255u)*3/4)
+          : packRgba8(230,230,230);
+      if (!e.isBaby && e.collarColor>0)
+        emitEntityInst(base,mobMat,atlas.loadFromJar(root+"_wool_undercoat.png",255,255,255),tint);
+      if (!e.sheared)
+        emitEntityInst(sheepMesh(lib,e.isBaby,true),mobMat,
+                       atlas.loadFromJar(root+"_wool"+suffix,255,255,255),tint);
       continue;
     }
 
@@ -2044,7 +2153,8 @@ EntityRenderScene buildEntityRenderScene(
       const TexSlice tex = atlas.loadFirstAvailable(cands, 150, 105, 65);
       const float sc = (shortId == "donkey") ? 0.87f : ((shortId == "mule") ? 0.92f : 1.0f);
       const glm::mat4 hm = mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(e.isBaby ? sc * 0.55f : sc));
-      emitEntityInst(buildHorseTpl(lib, shortId == "donkey" || shortId == "mule", modelSkin(atlas, tex)), hm, tex);
+      emitEntityInst(buildHorseTpl(lib, shortId == "donkey" || shortId == "mule",
+                                   e.chestedHorse, modelSkin(atlas, tex)), hm, tex);
       continue;
     }
     if (shortId == "cat" || shortId == "ocelot") {
@@ -2360,32 +2470,32 @@ EntityRenderScene buildEntityRenderScene(
   }
 
   // Emit hardware-instanced sign boards + sign text glyphs (all in the exact same 1 MDI draw call!)
-  const size_t firstSign = pending.size();
+  size_t firstSign = pending.size();
   size_t renderedSignBoardCount = 0;
-  if (anySignStates || !signs.empty()) {
+  if (anyDetailStates || (!instanceSources && !signs.empty())) {
     progress.set(LoadProgress::Signs);
-    // 1. Index parsed TileEntity sign texts by world block coordinate (x, y, z)
-    std::unordered_map<uint64_t, const SchematicSign*> signTextByPos;
-    signTextByPos.reserve(signs.size() * 2u + 1u);
+    // 1. Index sparse block entity data by world block coordinate (x, y, z)
+    std::unordered_map<uint64_t, const SchematicBlockDetail*> detailByPos;
+    detailByPos.reserve(signs.size() * 2u + 1u);
     for (const auto& s : signs) {
-      signTextByPos[packBlockPosKey(s.x, s.y, s.z)] = &s;
+      detailByPos[packBlockPosKey(s.x, s.y, s.z)] = &s;
     }
 
-    // 2. Fast palette-filtered scan of rmWorld to locate EVERY sign block (with or without text!)
+    // 2. Fast palette-filtered scan of rmWorld to locate models, even if no NBT was saved
     const uint32_t nStates = baker.internedStateCount();
-    std::vector<uint8_t> isSignSid(nStates, 0u);
+    std::vector<uint8_t> isDetailSid(nStates, 0u);
     for (uint32_t sid = 1u; sid < nStates; ++sid) {
-      if (isSignBlockShortName(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
-        isSignSid[sid] = 1u;
+      if (isInstancedBlock(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
+        isDetailSid[sid] = 1u;
       }
     }
 
-    struct PlacedSignBlock {
+    struct PlacedDetail {
       int32_t x, y, z;
       uint16_t sid;
     };
-    std::vector<PlacedSignBlock> placedSigns;
-    if (anySignStates && !rmWorld.sectionGrid.empty()) {
+    std::vector<PlacedDetail> placedDetails;
+    if (anyDetailStates && !rmWorld.sectionGrid.empty()) {
       const uint32_t strideZ = rmWorld.dimSecX;
       const uint32_t strideY = rmWorld.dimSecX * rmWorld.dimSecZ;
       for (uint32_t sy = 0; sy < rmWorld.dimSecY; ++sy) {
@@ -2399,11 +2509,11 @@ EntityRenderScene buildEntityRenderScene(
             const int32_t baseZ = (rmWorld.minSecZ + static_cast<int32_t>(sz)) * 16;
             if (entry < 0) {
               const uint16_t sid = static_cast<uint16_t>(-(entry + 1));
-              if (sid < nStates && isSignSid[sid]) {
+              if (sid < nStates && isDetailSid[sid]) {
                 for (int ly = 0; ly < 16; ++ly)
                   for (int lz = 0; lz < 16; ++lz)
                     for (int lx = 0; lx < 16; ++lx)
-                      placedSigns.push_back({baseX + lx, baseY + ly, baseZ + lz, sid});
+                      placedDetails.push_back({baseX + lx, baseY + ly, baseZ + lz, sid});
               }
               continue;
             }
@@ -2417,16 +2527,16 @@ EntityRenderScene buildEntityRenderScene(
                 const uint32_t w = brickData[wi];
                 if (w == 0u) continue;
                 const uint16_t s0 = static_cast<uint16_t>(w & 0xFFFFu);
-                if (s0 < nStates && isSignSid[s0]) {
+                if (s0 < nStates && isDetailSid[s0]) {
                   const uint32_t vIdx = wi * 2u;
-                  placedSigns.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
+                  placedDetails.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
                                          baseY + static_cast<int32_t>(vIdx >> 8u),
                                          baseZ + static_cast<int32_t>((vIdx >> 4u) & 15u), s0});
                 }
                 const uint16_t s1 = static_cast<uint16_t>(w >> 16u);
-                if (s1 < nStates && isSignSid[s1]) {
+                if (s1 < nStates && isDetailSid[s1]) {
                   const uint32_t vIdx = wi * 2u + 1u;
-                  placedSigns.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
+                  placedDetails.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
                                          baseY + static_cast<int32_t>(vIdx >> 8u),
                                          baseZ + static_cast<int32_t>((vIdx >> 4u) & 15u), s1});
                 }
@@ -2434,9 +2544,9 @@ EntityRenderScene buildEntityRenderScene(
               continue;
             }
 
-            uint8_t localIsSign[256]{};
+            uint8_t localIsDetail[256]{};
             uint16_t localSid[256]{};
-            bool brickHasSign = false;
+            bool brickHasDetail = false;
             const uint32_t palCap = std::min<uint32_t>(palWords, 128u);
             for (uint32_t pw = 0; pw < palCap; ++pw) {
               const uint32_t w = brickData[pw];
@@ -2444,16 +2554,16 @@ EntityRenderScene buildEntityRenderScene(
               const uint16_t s1 = static_cast<uint16_t>(w >> 16u);
               localSid[pw * 2u] = s0;
               localSid[pw * 2u + 1u] = s1;
-              if (s0 < nStates && isSignSid[s0]) {
-                localIsSign[pw * 2u] = 1u;
-                brickHasSign = true;
+              if (s0 < nStates && isDetailSid[s0]) {
+                localIsDetail[pw * 2u] = 1u;
+                brickHasDetail = true;
               }
-              if (s1 < nStates && isSignSid[s1]) {
-                localIsSign[pw * 2u + 1u] = 1u;
-                brickHasSign = true;
+              if (s1 < nStates && isDetailSid[s1]) {
+                localIsDetail[pw * 2u + 1u] = 1u;
+                brickHasDetail = true;
               }
             }
-            if (!brickHasSign) continue;
+            if (!brickHasDetail) continue;
 
             const uint32_t* idxSrc = brickData + palWords;
             const uint32_t perWordLog2 = 5u - bpeLog2;
@@ -2461,16 +2571,16 @@ EntityRenderScene buildEntityRenderScene(
             const uint32_t bitStep = 1u << bpeLog2;
             const uint32_t bitMask = (1u << bitStep) - 1u;
             const uint32_t idxWords = 4096u >> perWordLog2;
-            const bool zeroIsSign = (localIsSign[0] != 0u);
+            const bool zeroIsDetail = (localIsDetail[0] != 0u);
             for (uint32_t wi = 0; wi < idxWords; ++wi) {
               uint32_t w = idxSrc[wi];
-              if (w == 0u && !zeroIsSign) continue;
+              if (w == 0u && !zeroIsDetail) continue;
               const uint32_t baseV = wi << perWordLog2;
               for (uint32_t k = 0; k < perWord; ++k) {
                 const uint32_t palIdx = w & bitMask;
-                if (localIsSign[palIdx]) {
+                if (localIsDetail[palIdx]) {
                   const uint32_t vIdx = baseV + k;
-                  placedSigns.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
+                  placedDetails.push_back({baseX + static_cast<int32_t>(vIdx & 15u),
                                          baseY + static_cast<int32_t>(vIdx >> 8u),
                                          baseZ + static_cast<int32_t>((vIdx >> 4u) & 15u),
                                          localSid[palIdx]});
@@ -2483,8 +2593,22 @@ EntityRenderScene buildEntityRenderScene(
       }
     }
 
-    SignFontAtlas fontAtlas(atlas, baker.jar());
-    const uint32_t glyphTplId = buildUnitGlyphQuadTpl(lib);
+    bool hasSigns = false;
+
+    for (const auto& ps : placedDetails) {
+      const auto name=stripNamespace(baker.blockNameOf(ps.sid));
+      if (isSignBlockShortName(name)) { hasSigns = true; continue; }
+      const auto it=detailByPos.find(packBlockPosKey(ps.x,ps.y,ps.z));
+      const auto* data=it==detailByPos.end()?nullptr:it->second;
+      const glm::vec3 base(float(ps.x+.5-originX),float(ps.y-originY),float(ps.z+.5-originZ));
+      emitBlockDetail(name,baker.stateDescriptionOf(ps.sid),base,data,atlas,lib,bannerCache,emitEntityInst);
+    }
+    for (size_t i=firstSign;i<pending.size();++i) pending[i].group=PendingInstance::Block;
+    firstSign=pending.size();
+
+    std::optional<SignFontAtlas> fontAtlas;
+    if (hasSigns) fontAtlas.emplace(atlas, baker.jar());
+    const uint32_t glyphTplId = hasSigns ? buildUnitGlyphQuadTpl(lib) : 0;
     std::vector<uint32_t> codepoints;
 
     auto emitFace = [&](const SignFaceText& face, const glm::mat4& faceMat, float maxLinePx, float lineHeightPx) {
@@ -2513,7 +2637,7 @@ EntityRenderScene buildEntityRenderScene(
         float lineW = 0.0f;
         size_t fitCount = 0;
         for (size_t ci = 0; ci < codepoints.size(); ++ci) {
-          const float adv = fontAtlas.getGlyph(codepoints[ci]).advance;
+          const float adv = fontAtlas->getGlyph(codepoints[ci]).advance;
           if (ci > 0 && lineW + adv > maxLinePx) break;
           lineW += adv;
           fitCount = ci + 1;
@@ -2524,7 +2648,7 @@ EntityRenderScene buildEntityRenderScene(
         const float lineTopY = 0.5f * totalTextH - static_cast<float>(li) * lineHeightPx - 1.0f;
 
         for (size_t ci = 0; ci < fitCount; ++ci) {
-          const GlyphMetric gm = fontAtlas.getGlyph(codepoints[ci]);
+          const GlyphMetric gm = fontAtlas->getGlyph(codepoints[ci]);
           if (gm.drawable) {
             TexSlice slice{};
             slice.layer = gm.layer;
@@ -2558,11 +2682,12 @@ EntityRenderScene buildEntityRenderScene(
       }
     };
 
-    for (const auto& ps : placedSigns) {
+    for (const auto& ps : placedDetails) {
       const std::string_view blkName = baker.blockNameOf(ps.sid);
       const std::string_view stateDesc = baker.stateDescriptionOf(ps.sid);
       const std::string shortBlk = stripNamespace(blkName);
 
+      if (!isSignBlockShortName(shortBlk)) continue;
       const bool isWallHanging = shortBlk.ends_with("_wall_hanging_sign");
       const bool isHanging = !isWallHanging && shortBlk.ends_with("_hanging_sign");
       const bool isWall = !isWallHanging && shortBlk.ends_with("_wall_sign");
@@ -2605,9 +2730,9 @@ EntityRenderScene buildEntityRenderScene(
       ++renderedSignBoardCount;
 
       // 4. Emit front & back sign text if a TileEntity exists at this position!
-      auto it = signTextByPos.find(packBlockPosKey(ps.x, ps.y, ps.z));
-      if (it == signTextByPos.end()) continue;
-      const SchematicSign& sign = *it->second;
+      auto it = detailByPos.find(packBlockPosKey(ps.x, ps.y, ps.z));
+      if (it == detailByPos.end()) continue;
+      const SchematicBlockDetail& sign = *it->second;
 
       // Unclipped full vanilla sign board centers!
       float boardYCenter = 13.33f / 16.0f;
@@ -2641,10 +2766,13 @@ EntityRenderScene buildEntityRenderScene(
   }
 
   scene.signCount = static_cast<uint32_t>(renderedSignBoardCount);
-  for (size_t n = firstSign; n < pending.size(); ++n) pending[n].gpu.flags |= 8u;
+  for (size_t n = firstSign; n < pending.size(); ++n) {
+    pending[n].gpu.flags |= 8u;
+    pending[n].group=PendingInstance::Sign;
+  }
   // Sort ALL instances by templateId to coalesce into minimal hardware-instanced draw calls!
   std::sort(pending.begin(), pending.end(), [](const PendingInstance& a, const PendingInstance& b) {
-    if ((a.gpu.flags & 8u) != (b.gpu.flags & 8u)) return (a.gpu.flags & 8u) == 0u;
+    if (a.group!=b.group) return a.group<b.group;
     if (a.templateId != b.templateId) return a.templateId < b.templateId;
     return a.gpu.texLayer < b.gpu.texLayer;
   });
@@ -2654,15 +2782,16 @@ EntityRenderScene buildEntityRenderScene(
   while (i < pending.size()) {
     const uint32_t tid = pending[i].templateId;
     const uint32_t first = static_cast<uint32_t>(scene.instances.size());
-    const bool sign = (pending[i].gpu.flags & 8u) != 0u;
-    while (i < pending.size() && pending[i].templateId == tid && ((pending[i].gpu.flags & 8u) != 0u) == sign) {
+    const auto group=pending[i].group;
+    while (i < pending.size() && pending[i].templateId == tid && pending[i].group==group) {
       scene.instances.push_back(pending[i].gpu);
       if (instanceSources) instanceSources->push_back(pending[i].source);
       ++i;
     }
     const uint32_t count = static_cast<uint32_t>(scene.instances.size()) - first;
     if (count > 0u && tid < scene.templates.size() && scene.templates[tid].indexCount > 0u) {
-      if (!sign) ++scene.entityBatchCount;
+      if (group==PendingInstance::Entity) ++scene.entityBatchCount;
+      if (group==PendingInstance::Block) ++scene.blockBatchCount;
       scene.batches.push_back({tid, first, count});
     }
   }

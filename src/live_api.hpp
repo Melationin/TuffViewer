@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 // POD only across the DLL boundary. Pointers to strings belong to TuffLive.
@@ -22,6 +23,20 @@ struct LiveEntity {
   char type[32], resource[128], label[96];
   bool operator==(const LiveEntity&) const = default;
 };
+// Render-only snapshots, independent of simulated entities and their IDs.
+struct LiveMovingBlock {
+  Cell pos;
+  uint32_t state;
+  float dx,dy,dz;
+  bool operator==(const LiveMovingBlock&) const = default;
+};
+// Null destination returns an upper bound (a retracting source also has a base).
+LIVE_API int liveMovingBlocks(const Live* sim, LiveMovingBlock* dst, int capacity);
+// Read on initial load, before ownership transfers to the simulation thread.
+struct LiveDecoration { Cell pos; int side; const char *pattern, *color; };
+struct LiveDisplay { int entity; uint32_t state; int offset; bool hasState, hasOffset; };
+LIVE_API bool liveDecoration(const Live*, size_t index, LiveDecoration*);
+LIVE_API bool liveDisplay(const Live*, size_t index, LiveDisplay*);
 struct LiveError { char text[512]{}; char warning[256]{}; };
 using VisitChange = void(*)(void*, Cell, uint32_t);
 LIVE_API void liveDrainChanges(Live* sim,void* context,VisitChange visit);

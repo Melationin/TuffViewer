@@ -213,6 +213,8 @@ enum class GridMobKind {
 struct GridMob {
   GridMobKind kind{};
   bool noAi = false;
+  enum class PigCoat : std::uint8_t { Temperate, Cold, Warm };
+  PigCoat pigCoat = PigCoat::Temperate;
   double gravity = 0.08;
   float stepHeight = 0.6f;
   float jumpStrength = 0.42f;

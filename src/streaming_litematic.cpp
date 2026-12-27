@@ -1114,8 +1114,11 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
               parseEntities(stream, outMeta.entities);
             } else if (withDetails && ft == 9 && keyBuf == "TileEntities" &&
                        (job.palette.empty() || std::any_of(job.palette.begin(), job.palette.end(),
-                          [&](uint16_t sid) { return baker.blockNameOf(sid).ends_with("_sign"); }))) {
-              parseSignTileEntitiesList(stream, outMeta.signs);
+                          [&](uint16_t sid) {
+                            auto name=baker.blockNameOf(sid);
+                            return name.ends_with("_sign") || name.ends_with("_banner") || name=="decorated_pot" || name.ends_with(":decorated_pot");
+                          }))) {
+              parseBlockDetails(stream, outMeta.signs);
             } else {
               stream.skipPayload(ft, 2);
             }

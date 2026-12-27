@@ -31,7 +31,9 @@ foreach($withOidn in @($true,$false)){
   if($LASTEXITCODE){throw 'Staging failed'}
   $items=Get-ChildItem -LiteralPath $payload -Recurse -File
   $shaders=@($items | Where-Object Extension -eq '.spv')
-  if ($shaders.Count -ne (8+[int]$withOidn) -or
+  if ($shaders.Count -ne (10+[int]$withOidn) -or
+      'dda_entities_single.spv' -notin $shaders.Name -or 'dda_entities_multi.spv' -notin $shaders.Name -or
+      'TuffLive.dll' -notin $items.Name -or
       'pathtrace_parallel.comp.spv' -notin $shaders.Name -or 'path_query_parallel.comp.spv' -notin $shaders.Name -or
       ('path_oidn_guides.comp.spv' -in $shaders.Name) -ne $withOidn -or
       (Test-Path -LiteralPath "$payload\oidn") -ne $withOidn){throw "Unexpected resources for $edition"}
@@ -55,7 +57,7 @@ foreach($withOidn in @($true,$false)){
 # Only ship the project inputs. Never include local builds, client JARs or test output.
 $archive=[IO.Compression.ZipFile]::Open("$stage\$sourceName",'Create')
 try {
-  foreach($name in @('src','include','icons','shaders','third_party','tests','docs','packaging','resources','LICENSE','CMakeLists.txt','CMakePresets.json','README.md','.gitignore')){
+  foreach($name in @('src','litematicWorld','include','icons','shaders','third_party','tests','docs','packaging','resources','LICENSE','CMakeLists.txt','CMakePresets.json','README.md','.gitignore')){
     foreach($item in (Get-ChildItem -LiteralPath "$src\$name" -File -Force -Recurse | Sort-Object FullName)){
       if($item.Extension -in '.jar','.litematic','.nbt','.schem','.pyc','.obj','.exe','.log','.tmp'){throw "Unwanted input: $item"}
       $relative=[IO.Path]::GetRelativePath($src,$item.FullName).Replace('\','/')

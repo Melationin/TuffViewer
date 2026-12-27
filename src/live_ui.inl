@@ -289,6 +289,10 @@ void drawLab(float width,float top,float height,float side) {
       ImGui::TextWrapped("%s",sim->inspect(cell()).c_str());
       if(ImGui::Checkbox("实体模型",&quality.entities)) dirty=true;
       ImGui::SameLine();
+      ImGui::BeginDisabled(!quality.entities);
+      bool pistons=sim->showPistons;
+      if(ImGui::Checkbox("活塞动画",&pistons)) sim->setPistons(pistons);
+      ImGui::EndDisabled();
       ImGui::Checkbox("标记",&markers);
       ImGui::SameLine();
       ImGui::TextDisabled("%d 个实体",info.entities);

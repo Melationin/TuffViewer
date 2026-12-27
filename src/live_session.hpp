@@ -202,6 +202,7 @@ class LiveSession {
       }
     }
     auto sid=baker.internBlockState(name,props);
+    if(tuff::vkc::needsFixedModel(name)) liveModels.markFixed(id);
     // A TNT block can become a rendered entity without another block edit.
     if(first && name=="tnt") liveModels.primeTnt();
     // An extending piston introduces a moving block and a head even if
@@ -282,6 +283,13 @@ public:
     return worker->edit(slot,action,id);
   }
   const auto& entities() const {return liveModels.entities();}
+  size_t movingCount() const {return liveModels.movingCount();}
+  bool showPistons=true;
+  void setPistons(bool enabled) {
+    showPistons=enabled;
+    if(worker) worker->pistons(enabled);
+    else capture.showPistons=enabled;
+  }
   LiveSession(const dda::RenderOptions& src, Cell dest, int preset, std::string* notice=nullptr):biome(preset) {
     if(_wcsicmp(src.schematicPath.extension().c_str(),L".litematic"))
       throw std::runtime_error("模拟需要 .litematic 文件");
@@ -303,6 +311,10 @@ public:
     }
     requested=dest;
     if(!baker.init(src.clientJarPath,{})) throw std::runtime_error("无法加载方块材质");
+    liveModels.loadAppearance(get(),[this](uint32_t id) {
+      mirror.names.try_emplace(id,liveState(get(),id));
+      return model(id);
+    });
   }
   void setBiome(int i,Projection& scene) {
     biome=i;
@@ -341,8 +353,13 @@ public:
       inventory=std::move(next->inventory);
       if(!next->slotMessage.empty()) slotMessage=std::move(next->slotMessage);
       failure=std::move(next->error);
-      mirror.apply(*next,[this](uint32_t id){return model(id);});
-      entityChange=liveModels.collect(next->entities);
+      mirror.apply(*next,[this,&entityChange](Cell pos,uint32_t old,uint32_t id){
+        const auto sid=model(id);
+        entityChange |= liveModels.updateFixed(pos,old,id,sid);
+        return sid;
+      });
+      entityChange |= liveModels.collect(next->entities);
+      entityChange|=liveModels.collectMoving(next->moving,[this](uint32_t id){return model(id);});
       first=false;
     }
     const bool blockChange=!mirror.changedGrid.empty() || !mirror.changedPages.empty();

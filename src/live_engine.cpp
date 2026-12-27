@@ -4,6 +4,7 @@
 #include "tuff/simulation/world_eater_pack.hpp"
 #include "tuff/simulation/containers/storage_blocks_core.hpp"
 #include <cstdio>
+#include <cstring>
 #include <sstream>
 #include <unordered_map>
 
@@ -11,6 +12,7 @@ using namespace tuff;
 struct Live {
   uint64_t lastInspectionId=0;
   LitematicSnapshot snapshot;
+  PreviewData preview;
   std::unordered_map<uint32_t, std::string> descriptions;
   litematicWorld& world() const { return *snapshot.world; }
 };
@@ -36,7 +38,7 @@ BlockState parse(std::string text) {
         throw std::invalid_argument("Invalid or duplicate block property");
     }
   }
-  return litematicBlock(text,props);
+  return litematicBlock(text,props,true);
 }
 }
 Live* liveOpen(const wchar_t* path, Cell p, bool humid, LiveError* error) {
@@ -48,11 +50,31 @@ Live* liveOpen(const wchar_t* path, Cell p, bool humid, LiveError* error) {
         std::snprintf(error->warning,sizeof error->warning,
           "投影数据版本 %lld 与 %d 不同，将按 26.1 读取，不自动转换。",
           static_cast<long long>(version),kLitematicTargetDataVersion);
-      });
+      }, &result->preview);
+    const auto &preview=result->preview;
+    if (preview.staticBlocks || preview.specialCarts) {
+      const auto len=std::strlen(error->warning);
+      std::snprintf(error->warning+len,sizeof error->warning-len,
+        "%s仅显示外观的方块或特殊矿车共 %zu 个，不模拟其专属功能。",
+        len ? "\n" : "",preview.staticBlocks+preview.specialCarts);
+    }
     result->world().setHumidBiome(humid);
     result->world().trackBlockChanges(true);
   })) return nullptr;
   return result.release();
+}
+bool liveDecoration(const Live* sim,size_t i,LiveDecoration* out) {
+  if(i>=sim->preview.decorations.size()) return false;
+  const auto& d=sim->preview.decorations[i];
+  *out={{d.pos.x,d.pos.y,d.pos.z},d.side,d.pattern.c_str(),d.color.c_str()};
+  return true;
+}
+bool liveDisplay(const Live* sim,size_t i,LiveDisplay* out) {
+  if(i>=sim->preview.displays.size()) return false;
+  const auto& d=sim->preview.displays[i];
+  *out={d.id,d.state ? uint32_t(d.state->id()) : 0u,d.offset.value_or(0),
+        d.state.has_value(),d.offset.has_value()};
+  return true;
 }
 void liveClose(Live* sim) { delete sim; }
 LiveInfo liveInfo(const Live* sim) {
@@ -154,7 +176,11 @@ int liveEntities(const Live* sim,LiveEntity* dst,int capacity) {
           case GridMobKind::ZombifiedPiglin: type="zombified_piglin";label="僵尸猪灵";break;
           case GridMobKind::IronGolem: type="iron_golem";label="铁傀儡";break;
           case GridMobKind::Mule: type="mule";label="骡子";break;
-          case GridMobKind::Pig: type="pig";label="猪";break;
+          case GridMobKind::Pig:
+            type="pig";label="猪";
+            if(e->mob->pigCoat==GridMob::PigCoat::Cold) std::strcpy(m.resource,"cold");
+            if(e->mob->pigCoat==GridMob::PigCoat::Warm) std::strcpy(m.resource,"warm");
+            break;
         }
         break;
       case GridEntityKind::Minecart:
@@ -162,7 +188,10 @@ int liveEntities(const Live* sim,LiveEntity* dst,int capacity) {
         label="矿车";
         switch(e->cartKind) {
           case GridCartKind::Chest: type="chest_minecart"; break;
-          case GridCartKind::Furnace: type="furnace_minecart"; break;
+          case GridCartKind::Furnace:
+            type="furnace_minecart";
+            if(e->fuel>0) std::strcpy(m.resource,"lit");
+            break;
           case GridCartKind::Hopper: type="hopper_minecart"; break;
           case GridCartKind::Tnt: type="tnt_minecart"; break;
           case GridCartKind::CommandBlock: type="command_block_minecart"; break;
@@ -196,6 +225,34 @@ int liveEntities(const Live* sim,LiveEntity* dst,int capacity) {
   }
   return n;
 }
+int liveMovingBlocks(const Live* sim,LiveMovingBlock* dst,int capacity) {
+  const auto& world=sim->world();
+  if(!dst) return int(world.pistonEntityCount()*2);
+  int n=0;
+  for(const auto& [pos,ptr]:world.pistonEntities()) {
+    const auto& piston=*ptr;
+    if(piston.removed || piston.movedState.isAir()) continue;
+    const Cell cell{pos.x,pos.y,pos.z};
+    const auto axis=Pos{}.relative(piston.direction);
+    const float offset=piston.extendedProgress();
+    auto state=piston.movedState;
+    // PistonHeadRenderer at the end of the current simulation step.
+    if(state.is(Blocks::PISTON_HEAD)) {
+      state=state.with("short",piston.progress<=.5f?"true":"false");
+    } else if(piston.source && !piston.extending) {
+      if(n==capacity) break;
+      dst[n++]={cell,state.with("extended","true").id(),0,0,0};
+      state=Blocks::PISTON_HEAD.defaultState()
+                .with("type",state.is(Blocks::STICKY_PISTON)?"sticky":"normal")
+                .with("facing",directionNameView(piston.direction))
+                .with("short",piston.progress>=.5f?"true":"false");
+    }
+    if(n==capacity) break;
+    dst[n++]={cell,state.id(),offset*axis.x,offset*axis.y,offset*axis.z};
+  }
+  return n;
+}
+
 void liveDrainChanges(Live* sim,void* context,VisitChange visit) {
   sim->world().drainBlockChanges([&](Pos p,BlockState::Id id) {
     visit(context,{p.x,p.y,p.z},id);
@@ -232,7 +289,8 @@ void liveCatalog(void* context,VisitItem visit) {
   }
 }
 bool liveIsContainer(uint32_t state) {
-  return sim::containerKindFromBlockState(BlockState::fromId(state))!=sim::ContainerKind::Unknown;
+  const auto kind=sim::containerKindFromBlockState(BlockState::fromId(state));
+  return kind!=sim::ContainerKind::Unknown && kind!=sim::ContainerKind::BrewingStand;
 }
 
 bool liveReadCargo(Live* handle,int id,LiveInventory* out) {

@@ -1,4 +1,6 @@
 #pragma once
+#include <optional>
+#include <utility>
 
 #include <array>
 #include <cstddef>
@@ -33,6 +35,7 @@ struct SchematicEntity {
   bool showArms = false;
   bool smallArmorStand = false;
   bool sheared = false;
+  bool chestedHorse = false;
 
   // Variant / sizing fields
   int32_t size = 0;         // slime / magma_cube / phantom size
@@ -49,6 +52,13 @@ struct SchematicEntity {
 
   // Block display / falling block / minecart custom display
   std::string blockStateName;
+  std::optional<int32_t> cartDisplayOffset;
+  std::vector<std::pair<std::string,std::string>> cartDisplayProperties;
+  bool cartHasFuel = false;
+  std::optional<uint16_t> cartModel;
+  uint16_t detailState = 0;
+  std::optional<size_t> decoration;
+  uint16_t movingState = 0; // live baker ID including all orientation properties
   std::array<float, 16> displayTransform{};
   bool hasDisplayTransform = false;
 
@@ -76,13 +86,15 @@ struct SignFaceText {
   }
 };
 
-// Parsed sign / hanging_sign block entity from TileEntities.
-struct SchematicSign {
+// Sparse per-position rendering data. Geometry comes from the final block state.
+struct SchematicBlockDetail {
   int32_t x = 0;
   int32_t y = 0;
   int32_t z = 0;
   SignFaceText front{};
   SignFaceText back{};
+  std::vector<std::pair<std::string,std::string>> patterns;
+  std::array<std::string,4> sherds{}; // back, left, right, front
 };
 
 // Vertex format for shared entity mesh templates (32 bytes).
@@ -145,7 +157,9 @@ struct EntityRenderScene {
   std::vector<EntityDrawBatch> batches;
   EntityTextureAtlas texAtlas;
 
-  // Entity batches precede sign batches, allowing independent draw ranges.
+  // Entities | fixed block details | signs. The middle range stays visible
+  // regardless of the two independent UI toggles.
+  uint32_t blockBatchCount = 0;
   uint32_t entityBatchCount = 0;
   uint32_t signCount = 0;
   uint32_t parsedEntityCount = 0;

@@ -86,7 +86,7 @@ public:
       auto& page=pages[slot];
       const unsigned i=local(p);
       if(page.states[i]==id) continue;
-      const auto sid=model(id);
+      const auto sid=model(p,page.states[i],id);
       if(!page.touched) {
         page.touched=true;
         touched.push_back(grid);

@@ -119,6 +119,41 @@ def generate(directory):
     directory.mkdir(parents=True, exist_ok=True)
     for name in ("dry", "wet", "eggs", "carts", "passive"):
         write(directory/(name+".litematic"), farm_fixture(name))
+    piston = fixture()
+    r = region(piston)
+    r["Position"] = (10, vec(0, 0, 0))
+    r["TileEntities"] = r["Entities"] = (9, (10, []))
+    r["BlockStatePalette"] = (9, (10, [
+        state("air"), state("stone"), state("piston", facing="east", extended="false")]))
+    cells = [0] * 256
+    cells[91:93] = [2, 1]  # (3,1,3) pushing stone east
+    r["BlockStates"] = (12, [sum(cells[x+i] << (2*i) for i in range(32)) for x in range(0, 256, 32)])
+    write(directory/"piston.litematic", piston)
+    # Preview-only decoration and an active redstone circuit share a section.
+    preview = fixture()
+    r = region(preview)
+    r["Position"] = (10, vec(0, 0, 0))
+    r["BlockStatePalette"] = (9, (10, [
+        state("air"), state("stone"), state("red_banner", rotation="0"),
+        state("decorated_pot", facing="south", waterlogged="false", cracked="false"),
+        state("redstone_lamp", lit="false"), state("brewing_stand", has_bottle_0="false",
+            has_bottle_1="false", has_bottle_2="false"), state("end_gateway")]))
+    cells = [1]*64 + [0]*192
+    cells[89:94] = [2, 3, 5, 6, 4]
+    packed = sum(v << (3*i) for i, v in enumerate(cells))
+    r["BlockStates"] = (12, [(packed >> i) & ((1<<64)-1) for i in range(0, 768, 64)])
+    r["TileEntities"] = (9, (10, [
+        dict(vec(1,1,3), id=(8,"minecraft:banner"), patterns=(9,(10,[
+            dict(pattern=(8,"minecraft:cross"), color=(8,"white"))]))),
+        dict(vec(2,1,3), id=(8,"minecraft:decorated_pot"),
+             sherds=(9,(8,["minecraft:archer_pottery_sherd"]*4))),
+        dict(vec(3,1,3), id=(8,"minecraft:brewing_stand"), BrewTime=(3,40))]))
+    r["Entities"] = (9, (10, [
+        dict(id=(8,"minecraft:spawner_minecart"), Pos=(9,(6,[1.5,1.,6.5]))),
+        dict(id=(8,"minecraft:command_block_minecart"), Pos=(9,(6,[4.5,1.,6.5])),
+             Command=(8,"say ignored"), DisplayOffset=(3,8),
+             DisplayState=(10,state("hopper", facing="down", enabled="true")))]))
+    write(directory/"preview.litematic", preview)
     good = fixture()
     write(directory/"basic.litematic", good)
     for block, props, items in [
@@ -249,6 +284,7 @@ def test(exe, directory, bads, recipes):
             assert "warning: MinecraftDataVersion" not in p.stderr, p.stderr
         counts[0 if good else 1] += 1
         return p.stdout if good else p.stderr
+    run("preview", 0, good=False)  # CLI still requires complete simulation support.
     for name, y, expected in [("wide", 100, "816x384x112 chunks=357 chunk_origin=-50,-7"),
                               ("tall", 319, "16x384x16 chunks=1 chunk_origin=0,-1"),
                               ("tiny", 100, "16x384x16 chunks=1 chunk_origin=0,-1")]:

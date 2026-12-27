@@ -201,6 +201,7 @@ bool traceFluid(ivec3 gv, uint sid, vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy,
             hit.hit = true;
             hit.isWater = false;
             hit.isCustomOrCross = false;
+            hit.disableAo = false;
             hit.t = t;
             hit.dir = 6u;
             hit.stateId = sid;

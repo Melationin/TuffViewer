@@ -316,7 +316,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
   const uint8_t* schemDataPtr = nullptr;
   size_t schemDataSize = 0;
   bool hasSchemPalette = false, hasSchemData = false;
-  std::vector<SchematicSign> schemRawSigns;
+  std::vector<SchematicBlockDetail> schemRawSigns;
 
   // Vanilla .nbt structure state
   bool hasNbtSize = false;
@@ -360,7 +360,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
       } else if (k == "Entities" && t == 9u) {
         parseEntities(sr, out.entities);
       } else if ((k == "BlockEntities" || k == "TileEntities") && t == 9u) {
-        parseSignTileEntitiesList(sr, schemRawSigns);
+        parseBlockDetails(sr, schemRawSigns);
       } else {
         sr.skipPayload(t, 2);
       }
@@ -412,7 +412,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
       } else if (k == "Entities" && t == 9u) {
         parseEntities(sr, out.entities);
       } else if ((k == "BlockEntities" || k == "TileEntities") && t == 9u) {
-        parseSignTileEntitiesList(sr, schemRawSigns);
+        parseBlockDetails(sr, schemRawSigns);
       } else {
         sr.skipPayload(t, 1);
       }
@@ -452,7 +452,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
         bool hasPos = false, hasSize = false, hasStates = false;
         std::vector<uint16_t> palette;
         const auto firstEntity = out.entities.size();
-        std::vector<SchematicSign> regionSigns;
+        std::vector<SchematicBlockDetail> regionSigns;
         const uint8_t* wordsPtr = nullptr;
         size_t wordCount = 0;
 
@@ -495,7 +495,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
           } else if (fk == "Entities" && ft == 9u) {
             parseEntities(r,out.entities);
           } else if (fk == "TileEntities" && ft == 9u) {
-            parseSignTileEntitiesList(r, regionSigns);
+            parseBlockDetails(r, regionSigns);
           } else {
             // Skip PendingBlockTicks, PendingFluidTicks in O(n) bytes with 0 allocs
             r.skipPayload(ft, 2);
@@ -580,7 +580,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
     } else if ((key == "Entities" || key == "entities") && t == 9u) {
       parseEntities(r, out.entities);
     } else if ((key == "BlockEntities" || key == "TileEntities") && t == 9u) {
-      parseSignTileEntitiesList(r, schemRawSigns);
+      parseBlockDetails(r, schemRawSigns);
     } else if (key == "size") {
       hasNbtSize = readVec3iStream(r, t, nbtSx, nbtSy, nbtSz);
     } else if (key == "author" && t == 8u) {
@@ -634,7 +634,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
         int32_t x = 0, y = 0, z = 0;
         int64_t state = -1;
         bool hasPos = false;
-        SchematicSign nbtSign;
+        SchematicBlockDetail nbtSign;
         bool hasSignNbt = false;
         while (true) {
           const uint8_t bt = r.readU8();
@@ -645,7 +645,7 @@ bool parseSchematicStream(StreamNbt& r, ModelBaker& baker, LoadedSchematic& out,
           } else if (bk == "state" && StreamNbt::isIntType(bt)) {
             state = r.readIntByType(bt);
           } else if (bk == "nbt" && bt == 10u) {
-            hasSignNbt = readSign(r, nbtSign, true);
+            hasSignNbt = readBlockDetail(r, nbtSign, true);
           } else {
             r.skipPayload(bt, 3);
           }

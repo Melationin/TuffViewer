@@ -20,6 +20,7 @@ struct LiveFrame {
   LiveInfo info{};
   std::vector<BlockDelta> changes;
   std::vector<LiveEntity> entities;
+  std::vector<LiveMovingBlock> moving;
   std::vector<std::pair<uint32_t,std::string>> names;
   Cell inspected{};
   char description[1024]{};
@@ -29,6 +30,7 @@ struct LiveFrame {
   double mspt=0;
 };
 struct LiveCapture {
+  bool showPistons=true;
   std::unordered_set<uint32_t> known;
   LiveFrame capture(Live* world,Cell selected,bool initial) {
     LiveFrame frame;
@@ -37,6 +39,15 @@ struct LiveCapture {
     liveInspect(world,selected,frame.description,sizeof frame.description);
     frame.entities.resize(frame.info.entities);
     frame.entities.resize(liveEntities(world,frame.entities.data(),frame.info.entities));
+    if(showPistons) {
+      const int capacity=liveMovingBlocks(world,nullptr,0);
+      if(capacity) {
+        frame.moving.resize(capacity);
+        frame.moving.resize(liveMovingBlocks(world,frame.moving.data(),capacity));
+        for(const auto& b:frame.moving)
+          if(known.insert(b.state).second) frame.names.emplace_back(b.state,liveState(world,b.state));
+      }
+    }
     struct Sink {
       LiveFrame& frame;
       std::exception_ptr failure;
@@ -67,7 +78,7 @@ struct LiveCapture {
 // Acknowledging a frame wakes the publisher even if the world is paused.
 class LiveWorker {
   using Clock=std::chrono::steady_clock;
-  enum class Op { Rate, Step, Write, Use, Biome, Inspect, Slot, Fuel };
+  enum class Op { Rate, Step, Write, Use, Biome, Pistons, Inspect, Slot, Fuel };
   struct Command {Op op; int value; Cell pos; std::string state; uint64_t serial; LiveSlot slot{}; double x=0,z=0;};
   Live* world;
   LiveCapture capture;
@@ -145,6 +156,7 @@ class LiveWorker {
           case Op::Use: case Op::Write:
             liveSet(world,cmd.pos,cmd.op==Op::Use?nullptr:cmd.state.c_str(),&e);
             break;
+          case Op::Pistons: capture.showPistons=cmd.value!=0; break;
           case Op::Biome: liveHumidity(world,cmd.value); break;
           case Op::Inspect: cursor=cmd.pos; watching=cmd.value!=0; cart=cmd.slot.entityId; break;
           case Op::Fuel: liveFuelCart(world,cmd.value,cmd.x,cmd.z,cmd.state.c_str(),&e); break;
@@ -193,6 +205,7 @@ public:
   uint64_t rate(int n){return push(Op::Rate,std::clamp(n,0,maxLiveTps));}
   uint64_t step(int n){return push(Op::Step,n);}
   uint64_t set(Cell p,const char* s){return push(s?Op::Write:Op::Use,0,p,s?s:"");}
+  uint64_t pistons(bool enabled){return push(Op::Pistons,enabled);}
   uint64_t humidity(bool humid){return push(Op::Biome,humid);}
   uint64_t inspect(Cell p,bool watch=false,int cart=0) {
     LiveSlot target{};target.entityId=cart;

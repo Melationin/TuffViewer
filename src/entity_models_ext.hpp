@@ -16,27 +16,38 @@ inline uint32_t buildChickenTpl(TemplateLibrary& lib) {
   });
 }
 
-inline uint32_t buildHorseTpl(TemplateLibrary& lib, bool longEars, ModelSkin64 skin) {
-  const auto key = (longEars ? "horse_donkey_" : "horse_") + std::to_string(skin.layer);
+inline uint32_t buildHorseTpl(TemplateLibrary& lib, bool longEars, bool chest, ModelSkin64 skin) {
+  const auto key = (chest ? "pack_" : longEars ? "horse_donkey_" : "horse_") + std::to_string(skin.layer);
   return lib.getOrBuild(key, [=](MeshBuilder& mb) {
     mb.skin = skin;
     // Body
-    mb.addMcBox({0, 11, 5}, {0, 0, 0}, {-5, -8, -17}, {10, 10, 22}, 0.0f, 0, 32, 64, 64);
+    mb.addMcBox({0, 11, 5}, {0, 0, 0}, {-5, -8, -17}, {10, 10, 22}, 0.05f, 0, 32, 64, 64);
     // Neck + Head + Muzzle + Ears
-    mb.addMcBox({0, 4, -10}, {30, 0, 0}, {-2.05f, -6, -2}, {4, 12, 7}, 0.0f, 0, 35, 64, 64);
-    mb.addMcBox({0, 4, -10}, {30, 0, 0}, {-3, -11, -2}, {6, 5, 7}, 0.0f, 0, 13, 64, 64);
-    mb.addMcBox({0, 4, -10}, {30, 0, 0}, {-2, -11, -7}, {4, 5, 5}, 0.0f, 0, 25, 64, 64);
-    const float earH = longEars ? 7.0f : 3.0f;
-    mb.addMcBox({0, 4, -10}, {30, 0, 0}, {-2.5f, -11 - earH, 3}, {2, earH, 1}, 0.0f, 19, 16, 64, 64);
-    mb.addMcBox({0, 4, -10}, {30, 0, 0}, {0.5f, -11 - earH, 3}, {2, earH, 1}, 0.0f, 19, 16, 64, 64);
+    mb.addMcBox({0, 4, -12}, {30, 0, 0}, {-2.05f, -6, -2}, {4, 12, 7}, 0.0f, 0, 35, 64, 64);
+    mb.addMcBox({0, 4, -12}, {30, 0, 0}, {-3, -11, -2}, {6, 5, 7}, 0.0f, 0, 13, 64, 64);
+    mb.addMcBox({0, 4, -12}, {30, 0, 0}, {-2, -11, -7}, {4, 5, 5}, 0.0f, 0, 25, 64, 64);
+    if (longEars) {
+      // Rotate the ear anchors and their local frames with the parent neck.
+      const glm::mat3 neck(glm::rotate(glm::mat4(1),30.f*kDegToRad,glm::vec3(1,0,0)));
+      for (float side : {-1.f,1.f}) {
+        const auto pivot=glm::vec3(0,4,-12)+neck*glm::vec3(side*1.25f,-10,4);
+        mb.addMcBox(pivot, {15,0,15*side}, {-1,-7,0}, {2,7,1}, 0, 0,12,64,64,false,neck);
+      }
+    } else {
+      for (float x : {-2.55f,.55f})
+        mb.addMcBox({0,4,-12}, {30,0,0}, {x,-13,4}, {2,3,1}, -.001f, 19,16,64,64);
+    }
+    if (chest)
+      for (float side : {-1.f,1.f})
+        mb.addMcBox({6*side,3,5}, {0,-90*side,0}, {-4,0,-2}, {8,8,3}, 0, 26,21,64,64);
     // Vanilla leaves 0.01 model pixels between the mane and the neck at z=5.
-    mb.addMcBox({0, 4, -10}, {30, 0, 0}, {-1, -11, 5.01f}, {2, 16, 2}, 0.0f, 56, 36, 64, 64);
-    mb.addMcBox({0, 3, 14}, {30, 0, 0}, {-1.5f, 0, 0}, {3, 14, 4}, 0.0f, 42, 36, 64, 64);
-    // 4 Legs
-    mb.addMcBox({-3.5f, 13, -9}, {0, 0, 0}, {-2, 0, -2}, {4, 11, 4}, 0.0f, 48, 21, 64, 64);
-    mb.addMcBox({3.5f, 13, -9}, {0, 0, 0}, {-2, 0, -2}, {4, 11, 4}, 0.0f, 48, 21, 64, 64, true);
-    mb.addMcBox({-3.5f, 13, 7}, {0, 0, 0}, {-2, 0, -2}, {4, 11, 4}, 0.0f, 48, 21, 64, 64);
-    mb.addMcBox({3.5f, 13, 7}, {0, 0, 0}, {-2, 0, -2}, {4, 11, 4}, 0.0f, 48, 21, 64, 64, true);
+    mb.addMcBox({0, 4, -12}, {30, 0, 0}, {-1, -11, 5.01f}, {2, 16, 2}, 0.0f, 56, 36, 64, 64);
+    mb.addMcBox({0, 6, 7}, {30, 0, 0}, {-1.5f, 0, 0}, {3, 14, 4}, 0.0f, 42, 36, 64, 64);
+    for (float x : {-4.f,4.f}) {
+      const float dx = x<0 ? -1.f : -3.f;
+      mb.addMcBox({x,14,-10}, {}, {dx,-1.01f,-1.9f}, {4,11,4}, 0,48,21,64,64,x>0);
+      mb.addMcBox({x,14,7}, {}, {dx,-1.01f,-1}, {4,11,4}, 0,48,21,64,64,x>0);
+    }
   });
 }
 
@@ -85,7 +96,7 @@ inline uint32_t buildIronGolemTpl(TemplateLibrary& lib) {
     mb.addMcBox({0, -7, -2}, {0, 0, 0}, {-4, -12, -5.5f}, {8, 10, 8}, 0.0f, 0, 0, 128, 128);
     mb.addMcBox({0, -7, -2}, {0, 0, 0}, {-1, -5, -7.5f}, {2, 4, 2}, 0.0f, 24, 0, 128, 128);
     mb.addMcBox({0, -7, 0}, {0, 0, 0}, {-9, -2, -6}, {18, 12, 11}, 0.0f, 0, 40, 128, 128);
-    mb.addMcBox({0, -7, 0}, {0, 0, 0}, {-4.5f, 10, -3}, {9, 5, 6}, 0.0f, 0, 70, 128, 128);
+    mb.addMcBox({0, -7, 0}, {0, 0, 0}, {-4.5f, 10, -3}, {9, 5, 6}, 0.5f, 0, 70, 128, 128);
     mb.addMcBox({0, -7, 0}, {0, 0, 0}, {-13, -2.5f, -3}, {4, 30, 6}, 0.0f, 60, 21, 128, 128);
     mb.addMcBox({0, -7, 0}, {0, 0, 0}, {9, -2.5f, -3}, {4, 30, 6}, 0.0f, 60, 58, 128, 128);
     mb.addMcBox({-4, 11, 0}, {0, 0, 0}, {-3.5f, -3, -3}, {6, 16, 5}, 0.0f, 37, 0, 128, 128);

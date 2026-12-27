@@ -2,11 +2,9 @@
 // one shared world for all regions; basic static containers with Items;
 // rideable/chest/hopper/TNT/furnace minecarts, passengers, block and fluid
 // ticks.
-// TODO: components/loot tables, moving pistons,
-// other entities and mob behaviors, custom components, unsupported block-entity
-// fields and DataFixer. Reject instead of discarding. ProjectionWorld itself
-// remains a subset of vanilla; the importer is not a save loader, and cannot
-// validate equivalence of every registered block behavior.
+// Interactive preview opts into visual fallback for registered blocks and
+// special carts. CLI imports remain strict. Neither mode runs command NBT,
+// upgrades saves with DataFixer or infers state for unsupported inventories.
 #include "tuff/core/nbt.hpp"
 #include "tuff/simulation/litematic_import.hpp"
 #include "tuff/simulation/standard_blocks_pack.hpp"
@@ -79,13 +77,27 @@ std::string canonical(std::string name) {
     name = "minecraft:" + name;
   return name;
 }
-BlockState block(const Tag &t) {
+bool displayOnly(BlockState state) {
+  const auto &b = state.block();
+  const auto kind = sim::containerKindFromBlockState(state);
+  if (!b.supported() || state.is(Blocks::MOVING_PISTON) ||
+      kind == sim::ContainerKind::BrewingStand)
+    return true;
+#ifndef TUFF_PROJECTION_RECIPES
+  if (kind == sim::ContainerKind::Crafter || sim::isFurnaceContainerKind(kind))
+    return true;
+#endif
+  return b.hasBlockEntity() && kind == sim::ContainerKind::Unknown &&
+         !state.is(Blocks::COMPARATOR) && !b.isSign();
+}
+
+BlockState block(const Tag &t, bool preview = false) {
   fields(t, {"Name", "Properties"});
   const auto name = canonical(required(t, "Name", 8).asString());
   const auto *b = findBlockByName(name);
   if (!b)
     fail("unknown block: " + name);
-  if (!b->supported())
+  if (!preview && !b->supported())
     fail("unsupported block: " + name);
   std::map<std::string, std::string> props;
   if (const auto *p = t.get("Properties")) {
@@ -101,6 +113,7 @@ BlockState block(const Tag &t) {
   if (!b->stateDefinition().variantOf(props, variant))
     fail("invalid block properties: " + name);
   BlockState state(name, props);
+  if (preview) return state;
   const auto kind = sim::containerKindFromBlockState(state);
   if (b->hasBlockEntity() && kind == sim::ContainerKind::Unknown &&
       !state.is(Blocks::COMPARATOR) && !b->isSign())
@@ -115,10 +128,10 @@ BlockState block(const Tag &t) {
 #endif
   return state;
 }
-BlockState namedBlock(const std::string &name) {
+BlockState namedBlock(const std::string &name, bool preview) {
   auto t = Tag::makeCompound();
   t.put("Name", Tag::makeString(name));
-  return block(t);
+  return block(t, preview);
 }
 void inventory(const Tag &tag, sim::ContainerInventory &inv, int offset = 0) {
   std::set<int> slots;
@@ -185,7 +198,7 @@ struct Region {
   unsigned bits;
 };
 
-Region prepareRegion(const Tag &region) {
+Region prepareRegion(const Tag &region, bool preview) {
   fields(region, {"Position", "Size", "BlockStatePalette", "BlockStates",
                   "TileEntities", "Entities", "PendingBlockTicks",
                   "PendingFluidTicks"});
@@ -205,7 +218,7 @@ Region prepareRegion(const Tag &region) {
   if (pal.empty() || pal.size() > 65536)
     fail("invalid palette size");
   for (const auto &p : pal)
-    palette.push_back(block(p));
+    palette.push_back(block(p, preview));
   const unsigned bits =
       std::max(2u, static_cast<unsigned>(std::bit_width(palette.size() - 1)));
   const auto area = std::uint64_t(size.x) * size.z;
@@ -220,6 +233,11 @@ Region prepareRegion(const Tag &region) {
 
 // Cross-region duplicates and tick ordering must be checked globally.
 struct Import {
+  PreviewData *preview = nullptr;
+  bool visual(BlockState state) const {
+    return preview && (state.is(Blocks::MOVING_PISTON) ||
+                       !world->behaviours().isSupported(state.block()));
+  }
   std::unique_ptr<Grid> world;
   std::vector<Pos> containers;
   std::size_t nonAir = 0;
@@ -267,7 +285,7 @@ void Import::installBlocks(const Region &r) {
     const Pos p{origin.x + int(i % size.x),
                 origin.y + int(i / area),
                 origin.z + int((i / size.x) % size.z)};
-    world->behaviours().requireSupported(state.block());
+    if (!preview) world->behaviours().requireSupported(state.block());
     const auto previous = world->getBlock(p);
     if (previous.id() == state.id())
       continue;
@@ -277,6 +295,10 @@ void Import::installBlocks(const Region &r) {
       fail("block installation out of bounds");
     if (!state.isAir())
       ++nonAir;
+    if (visual(state)) {
+      ++preview->staticBlocks;
+      continue;
+    }
     const auto kind = sim::containerKindFromBlockState(state);
     if (kind != sim::ContainerKind::Unknown) {
       sim::ContainerWorldTraits<Grid>::ensureContainer(*world, p, state);
@@ -302,7 +324,32 @@ void Import::installData(const Region &r) {
     const Pos p = local(posTag);
     if (!seenBE.emplace(p.x, p.y, p.z).second)
       fail("duplicate block entity position");
-    if (world->getBlock(p).block().isSign()) {
+    const auto installed = world->getBlock(p);
+    if (visual(installed)) {
+      // The bounded NBT parser already consumed the whole tag. Only copy
+      // decoration fields used by the renderer, never execute block NBT.
+      const auto name = installed.name();
+      if (name.ends_with("_banner")) {
+        int layers = 0;
+        for (const auto &layer : list(be, "patterns")) {
+          if (++layers > 16) break;
+          const auto *pattern = layer.get("pattern"), *color = layer.get("color");
+          if (pattern && pattern->isString() && color && color->isString())
+            preview->decorations.push_back({p,-1,pattern->asString(),color->asString()});
+        }
+      } else if (name.ends_with("decorated_pot") && be.get("sherds")) {
+        int side = 0;
+        for (const auto &item : required(be,"sherds",9).asList()) {
+          if (side == 4) break;
+          if (item.isString())
+            preview->decorations.push_back({p,side,item.asString(),{}});
+          ++side;
+        }
+      }
+      continue;
+    }
+    if (installed.block().isSign()) {
+      if (preview) continue;
       // The simulation uses the sign's block state only, never its text.
       fields(be, {"id", "x", "y", "z", "front_text", "back_text",
                   "components", "is_waxed"});
@@ -398,7 +445,9 @@ void Import::installData(const Region &r) {
         ? std::find(boats.begin(), boats.end(), std::string_view(id).substr(10))
         : boats.end();
     const bool isBoat = boat != boats.end();
-    if (!mob)
+    const bool special = preview && (id == "minecraft:command_block_minecart" ||
+                                    id == "minecraft:spawner_minecart");
+    if (!mob && !special)
       fields(tag, {"id",
                    "Pos",
                    "Motion",
@@ -412,6 +461,7 @@ void Import::installData(const Region &r) {
                    "explosion_speed_factor",
                    "Passengers",
                    "Rotation",
+                   "DisplayOffset", "DisplayState",
                    "FlippedRotation",
                    "HasTicked",
                    "UUID",
@@ -428,6 +478,9 @@ void Import::installData(const Region &r) {
                    "on_ground",
                    "portal_cooldown",
                    "invulnerable"});
+    const bool customDisplay = tag.get("DisplayOffset") || tag.get("DisplayState");
+    if (customDisplay && (!preview || isBoat || mob))
+      fail("unsupported minecart display fields");
     GridCartKind kind = GridCartKind::Rideable;
     if (isBoat) {
       if (tag.get("Fuel") || tag.get("Enabled") || tag.get("fuse"))
@@ -452,7 +505,11 @@ void Import::installData(const Region &r) {
       kind = GridCartKind::Tnt;
     else if (id == "minecraft:furnace_minecart")
       kind = GridCartKind::Furnace;
-    else
+    else if (special) {
+      kind = id == "minecraft:command_block_minecart" ? GridCartKind::CommandBlock
+                                                     : GridCartKind::Spawner;
+      ++preview->specialCarts;
+    } else
       fail("unsupported entity: " + id);
     Vec3 position{};
     if (vehicle)
@@ -471,6 +528,13 @@ void Import::installData(const Region &r) {
         : mob ? GridEntity::makeMob(position, *mob)
               : GridEntity::makeMinecart(position, kind);
     if (mob) {
+      if (mob == GridMobKind::Pig) {
+        if (const auto *v = tag.get("variant"); v && v->isString()) {
+          const auto variant = canonical(v->asString());
+          if (variant == "minecraft:cold") e.mob->pigCoat = GridMob::PigCoat::Cold;
+          if (variant == "minecraft:warm") e.mob->pigCoat = GridMob::PigCoat::Warm;
+        }
+      }
       if (tag.get("NoAI"))
         e.mob->noAi = bounded(integer(tag, "NoAI"), 0, 1, "NoAI");
       const auto *brain = tag.get("Brain");
@@ -590,6 +654,14 @@ void Import::installData(const Region &r) {
       inventory(tag, *e.cargo);
     }
     auto *added = world->addGridEntity(std::move(e));
+    if (customDisplay) {
+      PreviewData::Display display{added->id, {}, {}};
+      if (tag.get("DisplayState"))
+        display.state = block(required(tag, "DisplayState", 10), true);
+      if (tag.get("DisplayOffset"))
+        display.offset = bounded(integer(tag, "DisplayOffset"), INT32_MIN, INT32_MAX, "DisplayOffset");
+      preview->displays.push_back(std::move(display));
+    }
     if (vehicle && !added->startRiding(*vehicle, true))
       fail("invalid passenger link");
     for (const auto &child : list(tag, "Passengers"))
@@ -603,11 +675,12 @@ void Import::installData(const Region &r) {
     for (auto k : {"x", "y", "z"})
       posTag.put(k, required(tag, k, 3));
     const auto p = local(posTag);
-    const auto s = namedBlock(required(tag, "Block", 8).asString());
+    const auto s = namedBlock(required(tag, "Block", 8).asString(), preview != nullptr);
     if (&world->getBlock(p).block() != &s.block())
       fail("pending tick block does not match installed block");
     if (!tickKeys.emplace(p.x, p.y, p.z, s.name()).second)
       fail("duplicate pending block tick");
+    if (visual(world->getBlock(p))) continue;
     pending.push_back({p, s.block(),
                        bounded(integer(tag, "Time"), 0, 1000000, "Time"),
                        bounded(integer(tag, "Priority"), -3, 3, "Priority"),
@@ -638,8 +711,11 @@ void Import::finish() {
     const auto state = world->getBlock(p);
     if ((state.getView("lit") == "true" ||
          state.getView("crafting") == "true") &&
-        !seenBE.contains({p.x, p.y, p.z}))
-      fail("missing active container data");
+        !seenBE.contains({p.x, p.y, p.z})) {
+      if (!preview) fail("missing active container data");
+      world->removeContainer(p);
+      ++preview->staticBlocks;
+    }
   }
   std::stable_sort(
       pending.begin(), pending.end(),
@@ -656,20 +732,21 @@ void Import::finish() {
 
 namespace tuff {
 BlockState litematicBlock(const std::string &name,
-                          const std::map<std::string, std::string> &props) {
+                          const std::map<std::string, std::string> &props, bool preview) {
   auto t = Tag::makeCompound();
   t.put("Name", Tag::makeString(name));
   auto values = Tag::makeCompound();
   for (const auto &[k, v] : props)
     values.put(k, Tag::makeString(v));
   t.put("Properties", std::move(values));
-  return block(t);
+  return block(t, preview);
 }
 
 LitematicSnapshot loadLitematicWorld(const std::filesystem::path &path,
                                      std::optional<Pos> destination,
                                      std::uint64_t budget,
-                                     LitematicVersionNotice onVersionMismatch) {
+                                     LitematicVersionNotice onVersionMismatch, PreviewData *preview) {
+  if (preview) *preview = {};
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f || f.tellg() <= 0 || f.tellg() > 16 * 1024 * 1024)
     fail("cannot read input, empty, or exceeds 16 MiB");
@@ -695,7 +772,7 @@ LitematicSnapshot loadLitematicWorld(const std::filesystem::path &path,
   std::vector<Region> parts;
   Pos low{}, high{};
   for (const auto &[name, tag] : regions) {
-    auto r = prepareRegion(tag);
+    auto r = prepareRegion(tag, preview != nullptr);
     const Pos end{r.origin.x + r.size.x, r.origin.y + r.size.y,
                   r.origin.z + r.size.z};
     if (parts.empty()) {
@@ -722,10 +799,22 @@ LitematicSnapshot loadLitematicWorld(const std::filesystem::path &path,
                origin.z + (p.z - low.z)};
   };
   Import job;
+  job.preview = preview;
   job.world = std::make_unique<Grid>(
       size.x, size.z, origin.y, origin.y + size.y, origin.x, origin.z,
       1000000, budget);
   registerStandardBlocksPack(job.world->behaviours());
+  if (preview) {
+    // Keep collision and authored states. Disable block callbacks only for
+    // unsupported types. New moving pistons still need the host's normal hooks.
+    job.world->setUnavailablePolicy(UnavailableBehaviourPolicy::Ignore);
+    for (const auto &part : parts)
+      for (auto state : part.palette)
+        if (displayOnly(state) && !state.is(Blocks::MOVING_PISTON))
+          job.world->behaviours().markUnavailable(state.block());
+    job.world->cartCommand = [](GridEntity &) { return 0; };
+    job.world->cartSpawner = [](GridEntity &) {};
+  }
   job.world->finalizeBehaviours();
   job.world->random.setSeed(26);
   for (auto &part : parts) {

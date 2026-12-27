@@ -1176,115 +1176,32 @@ bool ModelBaker::tryBakeBlockEntityFallback(
                                       ? (chestPrefix + "_left")
                                       : ((chestType == "right") ? (chestPrefix + "_right") : chestPrefix);
 
-    auto sub = [&](int rx, int ry, int rw, int rh, bool flipV, std::string_view style) {
-      return getOrRegisterEntitySubTile(sheetPath, rx, ry, rw, rh, flipV, style);
+    // ChestModel uses ModelPart.Cube UVs, with Y increasing upwards.
+    // The +Z face is the front (including the red trapped-chest trim).
+    const bool left = chestType == "left", right = chestType == "right";
+    const uint32_t seam = left ? 2u : right ? 1u : 0u;
+    auto part = [&](int x, int y, int z, int w, int h, int d, int v, uint32_t faces,
+                    std::string_view style) {
+      const int u0[] = {d+w, 0, d+w, d, 2*d+w, d};
+      const int v0[] = {v+d, v+d, v, v, v+d, v+d};
+      std::array<uint16_t, 6> tex{};
+      std::array<std::array<float,4>,6> uv{};
+      faces &= ~seam;
+      for (int i=0; i<6; ++i) {
+        if (!(faces & (1u<<i))) continue;
+        const bool side = i!=2 && i!=3;
+        const int width = i<2 ? d : w, height = side ? h : d;
+        tex[i] = getOrRegisterEntitySubTile(sheetPath,u0[i],v0[i],width,height,i!=3,style);
+        uv[i] = {side ? float(width) : 0.f, 0.f, side ? 0.f : float(width), float(height)};
+      }
+      emitRotatedBox(x,y,z,x+w,y+h,z+d,rotY,tex,uv,faces);
     };
-    auto rectUv = [](int w, int h) -> std::array<float, 4> {
-      return {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
-    };
-
-    if (chestType == "left") {
-      // +X half [0..15]x[1..15], -X seam face omitted
-      const uint32_t baseMask = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5);
-      std::array<uint16_t, 6> bTex{};
-      bTex[0] = sub(29, 33, 14, 10, true, fallbackStyle);
-      bTex[3] = sub(29, 19, 15, 14, false, fallbackStyle);
-      bTex[4] = sub(14, 33, 15, 10, true, fallbackStyle);
-      bTex[5] = sub(43, 33, 15, 10, true, fallbackStyle);
-      std::array<std::array<float, 4>, 6> bUv{};
-      bUv[0] = rectUv(14, 10); bUv[3] = rectUv(15, 14); bUv[4] = rectUv(15, 10); bUv[5] = rectUv(15, 10);
-      emitRotatedBox(0.0f, 0.0f, 1.0f, 15.0f, 9.5f, 15.0f, rotY, bTex, bUv, baseMask);
-
-      const uint32_t lidMask = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
-      std::array<uint16_t, 6> lTex{};
-      lTex[0] = sub(29, 14, 14, 5, true, fallbackStyle);
-      lTex[2] = sub(14, 0, 15, 14, false, fallbackStyle);
-      lTex[3] = sub(29, 0, 15, 14, false, fallbackStyle);
-      lTex[4] = sub(14, 14, 15, 5, true, fallbackStyle);
-      lTex[5] = sub(43, 14, 15, 5, true, fallbackStyle);
-      std::array<std::array<float, 4>, 6> lUv{};
-      lUv[0] = rectUv(14, 5); lUv[2] = rectUv(15, 14); lUv[3] = rectUv(15, 14); lUv[4] = rectUv(15, 5); lUv[5] = rectUv(15, 5);
-      emitRotatedBox(0.0f, 9.5f, 1.0f, 15.0f, 14.0f, 15.0f, rotY, lTex, lUv, lidMask);
-
-      const uint32_t kMask = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4);
-      std::array<uint16_t, 6> kTex{};
-      kTex[0] = sub(2, 1, 1, 4, true, "latch");
-      kTex[2] = sub(1, 0, 1, 1, false, "latch");
-      kTex[3] = sub(2, 0, 1, 1, false, "latch");
-      kTex[4] = sub(1, 1, 1, 4, true, "latch");
-      std::array<std::array<float, 4>, 6> kUv{};
-      kUv[0] = rectUv(1, 4); kUv[2] = rectUv(1, 1); kUv[3] = rectUv(1, 1); kUv[4] = rectUv(1, 4);
-      emitRotatedBox(0.0f, 7.0f, 15.0f, 1.0f, 11.0f, 16.0f, rotY, kTex, kUv, kMask);
-    } else if (chestType == "right") {
-      // -X half [1..16]x[1..15], +X seam face omitted
-      const uint32_t baseMask = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5);
-      std::array<uint16_t, 6> bTex{};
-      bTex[1] = sub(0, 33, 14, 10, true, fallbackStyle);
-      bTex[3] = sub(29, 19, 15, 14, false, fallbackStyle);
-      bTex[4] = sub(14, 33, 15, 10, true, fallbackStyle);
-      bTex[5] = sub(43, 33, 15, 10, true, fallbackStyle);
-      std::array<std::array<float, 4>, 6> bUv{};
-      bUv[1] = rectUv(14, 10); bUv[3] = rectUv(15, 14); bUv[4] = rectUv(15, 10); bUv[5] = rectUv(15, 10);
-      emitRotatedBox(1.0f, 0.0f, 1.0f, 16.0f, 9.5f, 15.0f, rotY, bTex, bUv, baseMask);
-
-      const uint32_t lidMask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
-      std::array<uint16_t, 6> lTex{};
-      lTex[1] = sub(0, 14, 14, 5, true, fallbackStyle);
-      lTex[2] = sub(14, 0, 15, 14, false, fallbackStyle);
-      lTex[3] = sub(29, 0, 15, 14, false, fallbackStyle);
-      lTex[4] = sub(14, 14, 15, 5, true, fallbackStyle);
-      lTex[5] = sub(43, 14, 15, 5, true, fallbackStyle);
-      std::array<std::array<float, 4>, 6> lUv{};
-      lUv[1] = rectUv(14, 5); lUv[2] = rectUv(15, 14); lUv[3] = rectUv(15, 14); lUv[4] = rectUv(15, 5); lUv[5] = rectUv(15, 5);
-      emitRotatedBox(1.0f, 9.5f, 1.0f, 16.0f, 14.0f, 15.0f, rotY, lTex, lUv, lidMask);
-
-      const uint32_t kMask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
-      std::array<uint16_t, 6> kTex{};
-      kTex[1] = sub(0, 1, 1, 4, true, "latch");
-      kTex[2] = sub(1, 0, 1, 1, false, "latch");
-      kTex[3] = sub(2, 0, 1, 1, false, "latch");
-      kTex[4] = sub(1, 1, 1, 4, true, "latch");
-      std::array<std::array<float, 4>, 6> kUv{};
-      kUv[1] = rectUv(1, 4); kUv[2] = rectUv(1, 1); kUv[3] = rectUv(1, 1); kUv[4] = rectUv(1, 4);
-      emitRotatedBox(15.0f, 7.0f, 15.0f, 16.0f, 11.0f, 16.0f, rotY, kTex, kUv, kMask);
-    } else {
-      // Single chest [1..15]x[0..14]x[1..15]
-      const uint32_t baseMask = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5);
-      std::array<uint16_t, 6> bTex{};
-      bTex[0] = sub(0, 33, 14, 10, true, fallbackStyle);
-      bTex[1] = sub(28, 33, 14, 10, true, fallbackStyle);
-      bTex[3] = sub(28, 19, 14, 14, false, fallbackStyle);
-      bTex[4] = sub(14, 33, 14, 10, true, fallbackStyle);
-      bTex[5] = sub(42, 33, 14, 10, true, fallbackStyle);
-      std::array<std::array<float, 4>, 6> bUv{};
-      bUv[0] = rectUv(14, 10); bUv[1] = rectUv(14, 10); bUv[3] = rectUv(14, 14);
-      bUv[4] = rectUv(14, 10); bUv[5] = rectUv(14, 10);
-      emitRotatedBox(1.0f, 0.0f, 1.0f, 15.0f, 9.5f, 15.0f, rotY, bTex, bUv, baseMask);
-
-      const uint32_t lidMask = 0x3Fu;
-      std::array<uint16_t, 6> lTex{};
-      lTex[0] = sub(0, 14, 14, 5, true, fallbackStyle);
-      lTex[1] = sub(28, 14, 14, 5, true, fallbackStyle);
-      lTex[2] = sub(14, 0, 14, 14, false, fallbackStyle);
-      lTex[3] = sub(28, 0, 14, 14, false, fallbackStyle);
-      lTex[4] = sub(14, 14, 14, 5, true, fallbackStyle);
-      lTex[5] = sub(42, 14, 14, 5, true, fallbackStyle);
-      std::array<std::array<float, 4>, 6> lUv{};
-      lUv[0] = rectUv(14, 5); lUv[1] = rectUv(14, 5); lUv[2] = rectUv(14, 14);
-      lUv[3] = rectUv(14, 14); lUv[4] = rectUv(14, 5); lUv[5] = rectUv(14, 5);
-      emitRotatedBox(1.0f, 9.5f, 1.0f, 15.0f, 14.0f, 15.0f, rotY, lTex, lUv, lidMask);
-
-      const uint32_t kMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
-      std::array<uint16_t, 6> kTex{};
-      kTex[0] = sub(0, 1, 1, 4, true, "latch");
-      kTex[1] = sub(3, 1, 1, 4, true, "latch");
-      kTex[2] = sub(1, 0, 2, 1, false, "latch");
-      kTex[3] = sub(3, 0, 2, 1, false, "latch");
-      kTex[4] = sub(1, 1, 2, 4, true, "latch");
-      std::array<std::array<float, 4>, 6> kUv{};
-      kUv[0] = rectUv(1, 4); kUv[1] = rectUv(1, 4); kUv[2] = rectUv(2, 1); kUv[3] = rectUv(2, 1); kUv[4] = rectUv(2, 4);
-      emitRotatedBox(7.0f, 7.0f, 15.0f, 9.0f, 11.0f, 16.0f, rotY, kTex, kUv, kMask);
-    }
+    const int x = left ? 0 : 1, width = left || right ? 15 : 14;
+    // The closed lid covers the last row of the 10-pixel base. Drop that
+    // row rather than stretching either texture or emitting coplanar faces.
+    part(x,0,1,width,9,14,19,0x3b,fallbackStyle);
+    part(x,9,1,width,5,14,0,0x37,fallbackStyle);
+    part(left ? 0 : right ? 15 : 7,7,15,left || right ? 1 : 2,4,1,0,0x1f,"latch");
     return true;
   }
 
@@ -2099,7 +2016,11 @@ uint16_t ModelBaker::internBlockState(
     const auto tint = lava ? TM_None : TM_Water;
     info.meta = packBlockMeta(RL_Water, false, true, tint);
     info.lodMeta = packBlockLodMeta(lava ? 1 : 3, 0, true, false, tint, false, false, 0xffff);
-  } else if (!isWaterlogged && simpleCube) {
+  } else if (!isWaterlogged && simpleCube &&
+             std::all_of(baked.begin(), baked.end(), [](const auto& face) {
+               // The implicit cube path has no per-face AO flag.
+               return (face.meta & (1u << 11)) != 0;
+             })) {
     info.faceTex[0] = static_cast<uint32_t>(simpleTex[0]) | (static_cast<uint32_t>(simpleTex[1]) << 16);
     info.faceTex[1] = static_cast<uint32_t>(simpleTex[2]) | (static_cast<uint32_t>(simpleTex[3]) << 16);
     info.faceTex[2] = static_cast<uint32_t>(simpleTex[4]) | (static_cast<uint32_t>(simpleTex[5]) << 16);

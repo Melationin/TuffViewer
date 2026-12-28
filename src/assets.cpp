@@ -159,7 +159,8 @@ bool JarArchive::open(const std::filesystem::path& jarPath) {
     }
 
     const std::string_view name(reinterpret_cast<const char*>(rec + 46), nameLen);
-    if (name.starts_with("assets/minecraft/textures/") ||
+    if (name.starts_with("data/minecraft/painting_variant/") ||
+        name.starts_with("assets/minecraft/textures/") ||
         name.starts_with("assets/minecraft/blockstates/") ||
         name.starts_with("assets/minecraft/models/block/") ||
         name.starts_with("assets/minecraft/lang/")) {

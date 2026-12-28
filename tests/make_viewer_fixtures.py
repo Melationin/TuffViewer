@@ -39,6 +39,92 @@ def save(name, data):
 
 end = bytes([0])
 
+
+def region_fixtures():
+    def xyz(point):
+        return b"".join(tag(3, axis, number(v)) for axis, v in zip("xyz", point))
+
+    for reverse in (False, True):
+        anchor = (15, 5, 5) if reverse else (0, 0, 0)
+        entities = []
+        for facing in range(4):
+            point = (2 + facing * 4, 2.5, 3.03125)
+            pos = [pack(">d", v - origin) for v, origin in zip(point, anchor)]
+            entities.append(text("id", "minecraft:painting") + text("variant", "minecraft:skeleton") +
+                            tag(1, "facing", bytes([facing])) + sequence("Pos", pos, 6) + end)
+        palette = [text("Name", "minecraft:" + name) + end for name in ("air", "oak_sign")]
+        sign = text("id", "minecraft:sign") + xyz((1, 0, 0)) + text("Text1", '"origin"') + end
+        region = (compound("Position", xyz(anchor)) +
+                  compound("Size", xyz((-16, -6, -6) if reverse else (16, 6, 6))) +
+                  sequence("BlockStatePalette", palette) +
+                  tag(12, "BlockStates", number(18) + pack(">q", 4) + bytes(17 * 8)) +
+                  sequence("Entities", entities) + sequence("TileEntities", [sign]))
+        save("region_" + ("reverse" if reverse else "forward") + ".litematic",
+             tag(3, "Version", number(6)) + compound("Regions", compound("wall", region)))
+
+
+def block_entity_fixtures():
+    def block(name, **props):
+        return text("Name", "minecraft:" + name) + compound("Properties", b"".join(
+            text(k, v) for k, v in props.items()))
+
+    def scene(name, blocks=(), cart=None):
+        palette = [block("stone") + end]
+        entries = [position("pos", (x, 0, z)) + tag(3, "state", number(0)) + end
+                   for x in range(8) for z in range(7)]
+        for x, state, nbt in blocks:
+            entries.append(position("pos", (x, 2, 3)) + tag(3, "state", number(len(palette))) +
+                           (compound("nbt", nbt) if nbt else b"") + end)
+            palette.append(state + end)
+        pos = sequence("pos", [pack(">d", x) for x in (4., 2., 3.5)], 6)
+        save("be_" + name + ".nbt", position("size", (8, 5, 7)) + sequence("palette", palette) +
+             sequence("blocks", entries) + sequence("entities", [pos + compound("nbt", cart) + end] if cart else []))
+
+    scene("empty")
+    for facing in ("north", "south"):
+        for name in ("chest", "trapped_chest"):
+            scene(name + facing, [(3, block(name, facing=facing, type="single", waterlogged="false"), None)])
+    cart = text("id", "minecraft:minecart")
+    scene("hopper", cart=text("id", "minecraft:hopper_minecart"))
+    display = compound("DisplayState", block("hopper", facing="down", enabled="true"))
+    scene("custom", cart=cart + display + tag(3, "DisplayOffset", number(1)))
+    scene("raised", cart=cart + display + tag(3, "DisplayOffset", number(8)))
+    scene("cart", cart=cart)
+    pattern = sequence("patterns", [text("pattern", "minecraft:cross") + text("color", "white") + end])
+    sherds = sequence("sherds", [string("minecraft:archer_pottery_sherd")] * 4, 8)
+    for decorated in (False, True):
+        scene("decorated" if decorated else "plain", [
+            (0, block("bell", facing="south", attachment="floor", powered="false"), None),
+            (1, block("red_banner", rotation="0"), pattern if decorated else None),
+            (2, block("decorated_pot", facing="south", waterlogged="false", cracked="false"), sherds if decorated else None),
+            (3, block("skeleton_skull", rotation="8", powered="false"), None),
+            (4, block("conduit", waterlogged="false"), None),
+            (5, block("end_gateway"), None), (6, block("end_portal"), None)])
+
+
+def occlusion_fixtures():
+    # viewer_smoke --occlusion looks along +X through the first screen
+    # at a pig. A second screen changes the background but never its torso.
+    pig = "minecraft:pig"
+    for name, front in (("plain", "air"), ("red", "red_stained_glass"),
+                        ("water", "water"), ("wall", "stone")):
+        for rear in ((False,) if name == "wall" else (False, True)):
+            ids = ["air", "stone", front, "blue_stained_glass", "white_concrete"]
+            points = {(x, 0, z): 1 for x in range(7) for z in range(7)}
+            for z in range(7):
+                for y in range(1, 5):
+                    points[1, y, z] = 2
+                    if rear:
+                        points[5, y, z] = 3
+                    points[6, y, z] = 4
+            coords = [pack(">d", x) for x in (3.5, 1., 3.5)]
+            animal = sequence("pos", coords, 6) + compound("nbt", text("id", pig)) + end
+            save("occlusion_" + name + ("_rear" if rear else "") + ".nbt",
+                 position("size", (7, 5, 7)) +
+                 sequence("palette", [text("Name", "minecraft:" + block) + end for block in ids]) +
+                 sequence("blocks", [position("pos", xyz) + tag(3, "state", number(i)) + end
+                                     for xyz, i in points.items()]) + sequence("entities", [animal]))
+
 if __name__ == "__main__":
     ids = ["minecraft:air", "minecraft:stone", "minecraft:oak_sign"]
     size = (4, 3, 2)
@@ -63,6 +149,10 @@ if __name__ == "__main__":
          sequence("blocks", blocks) + sequence("entities", [entity]))
     save("only_entity.nbt", position("size", size) + palette +
          sequence("blocks", []) + sequence("entities", [entity]))
+
+    occlusion_fixtures()
+    block_entity_fixtures()
+    region_fixtures()
 
     # A particle-only block model must still fill the view in --framing.
     shulker = text("Name", "minecraft:white_shulker_box") + compound("Properties", text("facing", "up"))

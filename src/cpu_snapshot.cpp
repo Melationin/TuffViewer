@@ -109,6 +109,7 @@ void computeSkyAndFogColors(float timeOfDay,
 struct HitInfo {
   bool hit = false;
   bool isCustomOrCross = false;
+  bool disableAo = false;
   bool isWater = false;
   float t = 0.0f;
   uint32_t dir = 0u;
@@ -761,6 +762,7 @@ struct CpuRaymarchCtx {
         bestIsTrans = isTransQuad;
         candHit.hit = true;
         candHit.isCustomOrCross = true;
+        candHit.disableAo = (qMeta & (1u << 11u)) == 0u;
         candHit.isWater = false;
         candHit.t = tHit;
         candHit.dir = shadeDir;
@@ -1105,6 +1107,13 @@ struct CpuRaymarchCtx {
     const glm::ivec3 n(kNormals[hit.dir][0], kNormals[hit.dir][1], kNormals[hit.dir][2]);
     const glm::ivec3 front = hit.vox + n;
 
+    if (hit.disableAo) {
+      outAo = 1.0f;
+      const auto f = hasBrickLights ? sampleWorldLight(front.x, front.y, front.z) : selfL;
+      outLight = {(std::max(selfL & 15u, f & 15u) + 0.5f) / 16.0f,
+                  (std::max(selfL >> 4u, f >> 4u) + 0.5f) / 16.0f};
+      return;
+    }
     if (!hasBrickLights && hit.isWater) {
       outAo = 1.0f;
       outLight = {0.5f / 16.0f, 15.5f / 16.0f};

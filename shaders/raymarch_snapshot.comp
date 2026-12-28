@@ -1,4 +1,7 @@
 #version 460
+#ifdef DDA_ENTITIES
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 #extension GL_GOOGLE_include_directive : require
 #ifdef DDA_CLOCK
 #extension GL_ARB_shader_clock : require
@@ -88,21 +91,16 @@ layout(std430, set = 0, binding = 9) buffer OutPixelBuf {
     uint outRgba[];
 };
 
-layout(std430, set = 0, binding = 10) writeonly buffer OutDepthBuf {
-    vec4 outDepthTrans[];
-};
-
-// Nearest reversed-Z depth across the motion AA samples. Reuse the centered
-// sample during still refinement so rasterized silhouettes do not jitter.
 float uncovered = 0.0;
-float opaqueZ = 0.0;
-float transZ = 0.0;
-vec4 overlay = vec4(0, 0, 0, 1);
-
-float projectedDepth(vec3 rel) {
-    vec4 p = ubo.viewProj * vec4(rel, 1.0);
-    return p.w > 1e-6 ? clamp(p.z / p.w, 0.0, 1.0) : 1.0;
-}
+#ifdef DDA_ENTITIES
+layout(set = 0, binding = 20) uniform texture2DMS entityColors;
+layout(set = 0, binding = 21) uniform texture2DMS entityDepths;
+vec4 entityColor;
+float rayLimit;
+#else
+const vec4 entityColor = vec4(0);
+const float rayLimit = 1e30;
+#endif
 
 layout(push_constant) uniform PushConstants {
     int minSecX;
@@ -308,6 +306,7 @@ vec3 evaluateSky(vec3 dir) {
 struct HitInfo {
     bool hit;
     bool isCustomOrCross;
+    bool disableAo;
     bool isWater;
     float t;
     uint dir;
@@ -344,6 +343,7 @@ bool integrateMediumStep(float dt, ivec3 exactVox, uint hDir, uint stateId, uint
     if (ts.remain < 0.03) {
         outHit.hit = true;
         outHit.isCustomOrCross = false;
+        outHit.disableAo = false;
         outHit.isWater = false;
         outHit.t = ts.firstT;
         outHit.dir = hDir;
@@ -384,6 +384,7 @@ bool testCrossPlant(vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint state
                     bestLocalT = t;
                     best.hit = true;
                     best.isCustomOrCross = true;
+                    best.disableAo = false;
                     best.isWater = false;
                     best.t = t;
                     best.dir = 2u;
@@ -414,6 +415,7 @@ bool testCrossPlant(vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint state
                     bestLocalT = t;
                     best.hit = true;
                     best.isCustomOrCross = true;
+                    best.disableAo = false;
                     best.isWater = false;
                     best.t = t;
                     best.dir = 2u;
@@ -482,6 +484,7 @@ bool testSimpleVoxel(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 g
             }
             outHit.hit = true;
             outHit.isCustomOrCross = false;
+            outHit.disableAo = false;
             outHit.isWater = false;
             outHit.t = ts.firstT;
             outHit.dir = hDir;
@@ -556,6 +559,7 @@ bool testSimpleVoxel(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 g
 
     outHit.hit = true;
     outHit.isCustomOrCross = false;
+    outHit.disableAo = false;
     outHit.isWater = false;
     outHit.t = tVox;
     outHit.dir = entryDir;
@@ -582,7 +586,7 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         uint quadOffset = blocks[stateId].bakedQuadOffset;
         bool cullSame = ((meta >> 5u) & 1u) != 0u;
         vec3 roL = ro - vec3(gv);
-        float bestT = 1e30;
+        float bestT = rayLimit;
         bool gotHit = false;
         bool bestIsTrans = false;
         HitInfo candHit;
@@ -669,6 +673,7 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
             bestIsTrans = isTransQuad;
             candHit.hit = true;
             candHit.isCustomOrCross = true;
+            candHit.disableAo = (qMeta & (1u << 11u)) == 0u;
             candHit.isWater = false;
             candHit.t = tHit;
             candHit.dir = shadeDir;
@@ -776,7 +781,7 @@ bool marchBrickSub(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
             vox.z += stepSign.z;
             dir = (stepSign.z > 0) ? 5u : 4u;
         }
-        if (any(lessThan(vox, minV)) || any(greaterThanEqual(vox, maxV))) {
+        if (tCur >= rayLimit || any(lessThan(vox, minV)) || any(greaterThanEqual(vox, maxV))) {
             break;
         }
     }
@@ -831,7 +836,7 @@ bool marchBrick(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
             sub.z += stepSign.z;
             dir = (stepSign.z > 0) ? 5u : 4u;
         }
-        if (any(lessThan(sub, ivec3(0))) || any(greaterThanEqual(sub, ivec3(4)))) {
+        if (tCur >= rayLimit || any(lessThan(sub, ivec3(0))) || any(greaterThanEqual(sub, ivec3(4)))) {
             break;
         }
     }
@@ -976,6 +981,12 @@ void computeVanillaAoAndLight(HitInfo hit, out float outAo, out vec2 outLight) {
     ivec3 n = kNormals[hit.dir];
     ivec3 front = hit.vox + n;
 
+    if (hit.disableAo) {
+        outAo = 1.0;
+        uint f = hasLights ? sampleWorldLight(front) : selfL;
+        outLight = (vec2(max(selfL & 15u, f & 15u), max(selfL >> 4u, f >> 4u)) + 0.5) / 16.0;
+        return;
+    }
     if (!hasLights && hit.isWater) {
         outAo = 1.0;
         outLight = vec2(0.5 / 16.0, 15.5 / 16.0);
@@ -1035,10 +1046,15 @@ vec3 rayDirForUv(vec2 uv) {
 }
 
 
+vec3 background(vec3 rd) {
+    if (entityColor.a > 0.0) return entityColor.rgb;
+    uncovered += 1.0;
+    return evaluateSky(rd);
+}
+
 vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     if (pc.dimSecX == 0u || pc.dimSecY == 0u || pc.dimSecZ == 0u) {
-        uncovered += 1.0;
-        return evaluateSky(rd);
+        return background(rd);
     }
 
     vec3 safeRd = vec3(
@@ -1060,12 +1076,11 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     vec3 tSm = min(t0s, t1s);
     vec3 tLg = max(t0s, t1s);
     float tEnter = max(max(tSm.x, max(tSm.y, tSm.z)), 0.0);
-    float maxRange = max(ubo.camFract.w * 2.5, 8192.0);
+    float maxRange = min(rayLimit, max(ubo.camFract.w * 2.5, 8192.0));
     float tExit  = min(min(tLg.x, min(tLg.y, tLg.z)), maxRange);
 
     if (tExit <= tEnter) {
-        uncovered += 1.0;
-        return evaluateSky(rd);
+        return background(rd);
     }
 
     ivec3 stepSign = ivec3(rd.x >= 0.0 ? 1 : -1, rd.y >= 0.0 ? 1 : -1, rd.z >= 0.0 ? 1 : -1);
@@ -1183,16 +1198,13 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     }
 
     END_TIME(traversalTicks);
-    if ((pc.flags & 32u) != 0u && ubo.sliceBounds.w == 0.0) {
-        if (hit.hit) opaqueZ = max(opaqueZ, projectedDepth(ro - baseRo + rd * hit.t));
-        if (ts.firstT >= 0.0) {
-            float z = projectedDepth(ro - baseRo + rd * ts.firstT);
-            if (z > transZ) {
-                transZ = z;
-                overlay = vec4(ts.accum, ts.remain);
-            }
-        }
-    }
+#ifdef DDA_ENTITIES
+    if (hit.hit) entityColor.a = 0.;
+#endif
+    // Entity color already includes distance fog. Only media in front of
+    // this particular sample contribute to the result.
+    if (!hit.hit && entityColor.a > 0.0)
+        return ts.accum + ts.remain * entityColor.rgb;
     vec3 skyRgb = evaluateSky(rd);
     if (!hit.hit) {
         uncovered += ts.remain;
@@ -1251,7 +1263,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     return mix(composited, ubo.fogColor.rgb, fogFactor);
 }
 
-vec3 traceSample(vec2 uv, float diffScale) {
+vec3 traceSample(vec2 uv, float diffScale, float depth) {
     vec3 baseRo = vec3(ubo.camSec.xyz - ivec3(pc.minSecX, pc.minSecY, pc.minSecZ)) * 16.0 + ubo.camFract.xyz;
     vec3 ro = baseRo, rd, rdDx, rdDy;
     if ((pc.flags & 8u) != 0u) {
@@ -1269,6 +1281,15 @@ vec3 traceSample(vec2 uv, float diffScale) {
         rdDx = (rayDirForUv(uv + vec2(1.0 / float(ubo.maxDrawsPerPass.z), 0.0)) - rd) * diffScale;
         rdDy = (rayDirForUv(uv + vec2(0.0, 1.0 / float(ubo.maxDrawsPerPass.w))) - rd) * diffScale;
     }
+#ifdef DDA_ENTITIES
+    rayLimit = 1e30;
+    if (depth > 0.0) {
+        // Invert z/w along the ray for both perspective and orthographic views.
+        vec4 origin = ubo.viewProj * vec4(ro - baseRo, 1.0);
+        vec4 slope = ubo.viewProj * vec4(rd, 0.0);
+        rayLimit = max(0., (origin.z - depth*origin.w)/(depth*slope.w - slope.z));
+    }
+#endif
     return traceRay(ro, baseRo, rd, rdDx, rdDy);
 }
 
@@ -1276,8 +1297,6 @@ vec3 traceSample(vec2 uv, float diffScale) {
 #define DDA_MULTISAMPLE
 #include "sample_group.glsl"
 shared vec4 sampleColor[64];
-shared vec2 sampleDepth[64];
-shared uint sampleOverlay[64];
 #endif
 #ifdef DDA_PROFILE
 void renderPixel() {
@@ -1289,7 +1308,7 @@ void main() {
     uvec2 lid=samplePixel(lane,count);
     bool refining=(pc.flags&4096u)!=0u;
 #else
-    const uint count=1u;
+    const uint count=1u, lane=0u;
     uvec2 lid=gl_GlobalInvocationID.xy;
 #endif
     bool valid=lid.x<pc.width && lid.y+pc.pad0<pc.height;
@@ -1300,26 +1319,78 @@ void main() {
         vec2 invRes=1.0/vec2(ubo.maxDrawsPerPass.zw);
         vec2 offset=vec2(.5)+ubo.lodParams.zw;
         float scale=1.;
+        const vec2 ms4[4]=vec2[4](vec2(3,1)/8.,vec2(7,3)/8.,vec2(1,5)/8.,vec2(5,7)/8.);
 #ifdef DDA_MULTISAMPLE
         if (!refining) scale=1.0/float(pc.ssaa);
-        const vec2 rgss4[4]=vec2[4](vec2(.25,.125),vec2(.875,.25),vec2(.125,.75),vec2(.75,.875));
-        if (count==4u) offset=rgss4[lane];
+        if (count==4u) offset=ms4[lane];
         if (refining) {
             vec2 r=(ubo.sliceBounds.w+float(lane))*vec2(.754877666,.569840296);
             offset=vec2(.5)+(r-roundEven(r));
         }
         if (count==16u) offset=(vec2(lane&3u,lane>>2u)+.5)*.25;
 #endif
-        rgbSum=traceSample((pixel+offset)*invRes,scale);
+#ifdef DDA_ENTITIES
+        // Vulkan standard sample positions. Keep the original DDA sampling
+        // pattern on empty pixels, including temporal jitter.
+        int n=int(ubo.maxMeshletsPerBin.y);
+        ivec2 coord=ivec2(lid);
+        vec4 depths=vec4(0);
+        depths.x=texelFetch(entityDepths,coord,0).r;
+        depths.y=texelFetch(entityDepths,coord,1).r;
+        if (n==4) {
+            depths.z=texelFetch(entityDepths,coord,2).r;
+            depths.w=texelFetch(entityDepths,coord,3).r;
+        }
+        bool covered=any(greaterThan(depths,vec4(0)));
+        // A centre-ray preview still needs sample coverage along silhouettes.
+        // Progressive refinement and export already distribute rays per pixel.
+        bool expand=covered && count==1u && ubo.sliceBounds.w==0.;
+        int rays=expand ? n : 1;
+        bool visible=false;
+        for (int i=0;i<rays;++i) {
+            vec2 sub=offset;
+            float depth=0.;
+            entityColor=vec4(0);
+            if (covered) {
+                int k=i;
+                if (expand) {
+                    sub=n==4 ? ms4[k] : vec2(k==0?.75:.25);
+                } else {
+                    // For jittered or 16-spp rays pick the closest available
+                    // raster sample. The regular 4-spp pattern matches exactly.
+                    float best=2.;
+                    for(int j=0;j<n;++j) {
+                        vec2 delta=sub-(n==4 ? ms4[j] : vec2(j==0?.75:.25));
+                        float d=dot(delta,delta);
+                        if (d<best) { best=d; k=j; }
+                    }
+                }
+                depth=depths[k];
+                if (depth>0.) entityColor=texelFetch(entityColors,coord,k);
+            }
+            rgbSum+=traceSample((pixel+sub)*invRes,scale,depth);
+            visible=visible || entityColor.a>0.;
+            if (expand && i==n-1 && !visible) {
+                // A fully hidden model must not change wall sampling. Replace
+                // the expanded pixel with the ordinary centre ray.
+                covered=false;
+                rgbSum=vec3(0);
+                uncovered=0.;
+                ++rays;
+            }
+        }
+        if (expand && visible) {
+            rgbSum/=float(n);
+            uncovered/=float(n);
+        }
+#else
+        rgbSum=traceSample((pixel+offset)*invRes,scale,0.);
+#endif
     }
 #ifdef DDA_MULTISAMPLE
-    // Reduce in sample order. The closest translucent depth and its overlay
-    // belong together, while opaque depth is a separate reverse-Z maximum.
     if (count>1u) {
         uint i=gl_LocalInvocationIndex;
         sampleColor[i]=vec4(rgbSum,uncovered);
-        sampleDepth[i]=vec2(opaqueZ,transZ);
-        sampleOverlay[i]=packUnorm4x8(overlay);
         barrier();
         if (lane!=0u || !valid) return;
         if (refining) {
@@ -1342,11 +1413,6 @@ void main() {
         for (uint j=i+1u;j<i+count;++j) {
             rgbSum+=sampleColor[j].rgb;
             uncovered+=sampleColor[j].a;
-            opaqueZ=max(opaqueZ,sampleDepth[j].x);
-            if (sampleDepth[j].y>transZ) {
-                transZ=sampleDepth[j].y;
-                overlay=unpackUnorm4x8(sampleOverlay[j]);
-            }
         }
     }
 #endif
@@ -1355,9 +1421,6 @@ void main() {
     vec3 avgRgb=clamp(rgbSum/sampleCount,0.,1.);
     uint index=lid.y*pc.width+lid.x;
     float previous = ubo.sliceBounds.w;
-    if ((pc.flags & 32u) != 0u && previous == 0.0) {
-        outDepthTrans[index] = vec4(opaqueZ, transZ, uintBitsToFloat(packUnorm4x8(overlay)), 0.0);
-    }
     float alpha = ((pc.flags & 128u) != 0u) ? clamp(1.0-uncovered/sampleCount,0.0,1.0) : 1.0;
     if (previous > 0.0) {
         vec4 old = unpackUnorm4x8(outRgba[index]);

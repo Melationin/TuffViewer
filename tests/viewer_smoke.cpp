@@ -1,5 +1,8 @@
 #include "viewer_export.hpp"
 #include "viewer_stats.hpp"
+#include "entity_mesher.hpp"
+#include "schematic_loader.hpp"
+#include "streaming_litematic.hpp"
 
 #include <cstdio>
 #include <iostream>
@@ -134,6 +137,151 @@ int wmain(int argc, wchar_t** argv) try {
     session.finishLoad();
     check(render()==before, "Manual retry changed pixels");
     std::puts("PASS synthetic device loss, actual device rebuild, pixel match, retry limit and manual retry");
+    return 0;
+  }
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--region-entities") {
+    using namespace tuff::vkc;
+    ModelBaker baker;
+    check(baker.init(opts.clientJarPath, {}), "Cannot open test assets");
+    RaymarchWorldData world;
+    StreamingLitematicMeta meta;
+    const auto dir = opts.schematicPath.parent_path();
+    std::string error;
+    for (auto name : {"region_forward.litematic", "region_reverse.litematic"}) {
+      LoadedSchematic full;
+      if (!loadSchematicFile(dir / name, baker, full, error) ||
+          !loadLitematicStreamingToRaymarch(dir / name, baker, 0, world, meta, error, true, 2))
+        throw std::runtime_error(error);
+      auto verify = [](const auto& data) {
+        check(data.entities.size() == 4 && data.signs.size() == 1, "Missing region details");
+        const auto& sign = data.signs.front();
+        check(sign.x == 1 && sign.y == 0 && sign.z == 0, "Block entity must use minimum corner");
+        for (int i = 0; i < 4; ++i) {
+          const auto& e = data.entities[i];
+          check(e.facing == i && e.x == 2 + i * 4 && e.y == 2.5 && e.z == 3.03125,
+                "Entity must use selection origin");
+        }
+      };
+      verify(full);
+      verify(meta);
+    }
+    auto assets = baker.finalizeAssetPack(true);
+    const auto mesh = buildEntityRenderScene(meta.entities, {}, RaymarchWorldData{}, baker, assets, 0, 0, 0);
+    unsigned seen = 0;
+    for (const auto& instance : mesh.instances) {
+      const auto* m = instance.model;
+      if (std::abs(m[5] - 1) < 1e-5) continue; // The tiled backs use unit transforms.
+      constexpr int nx[] = {0,-1,0,1}, nz[] = {1,0,-1,0};
+      const int i = (int(m[12]) - 2) / 4;
+      check(i >= 0 && i < 4 && m[12] == 2 + 4*i && m[13] == 2.5 && m[14] == 3.03125,
+            "Painting center");
+      check(std::abs(m[8]-nx[i]) < 1e-5 && std::abs(m[10]-nz[i]) < 1e-5 &&
+            std::abs(m[0]-4*nz[i]) < 1e-5 && std::abs(m[2]+4*nx[i]) < 1e-5 && std::abs(m[5] - 3) < 1e-5,
+            "Painting orientation and 4x3 dimensions");
+      seen |= 1u << i;
+    }
+    check(seen == 15 && mesh.instances.size() == 8, "Painting front and back count");
+    std::puts("PASS both region loaders, reversed axes, sign anchor and four painting directions");
+    return 0;
+  }
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--block-entities") {
+    const auto dir = opts.schematicPath.parent_path();
+    cam.pose = {4., 4.5, 11.5, -Camera::pi / 2, -.245f};
+    using Image = std::vector<uint8_t>;
+    auto render = [&](const std::string& name, bool fixed = false) {
+      opts.schematicPath = dir / ("be_" + name + ".nbt");
+      Projection scene(opts);
+      auto frame = scene.cfg;
+      Quality{}.apply(frame);
+      frame.width = 640; frame.height = 360; frame.ssaa = 1;
+      auto view = cam.view(scene.bounds);
+      view.orthographic = true;
+      view.orthoHalfHeight = 2.25f;
+      auto draw = [&] {
+        tuff::vkc::HeadlessSnapshotStats stats;
+        const uint8_t* pixels = nullptr;
+        std::string error;
+        if (!scene.gpu.draw(frame, view, stats, error, &pixels)) renderFailure(error);
+        return Image(pixels, pixels + 640 * 360 * 4);
+      };
+      auto image = draw();
+      if (fixed) {
+        frame.showEntities = frame.showSigns = false;
+        check(image == draw(), "entity or sign switch hid a fixed block");
+      }
+      return image;
+    };
+    check(render("chestsouth") != render("trapped_chestsouth"), "trap missing from front");
+    check(render("chestnorth") == render("trapped_chestnorth"), "trap on rear face");
+    const auto hopper = render("hopper");
+    check(hopper == render("custom"), "hopper cart must display the default block at offset 1");
+    check(hopper != render("cart") && hopper != render("raised"), "missing cart load or offset");
+    const auto empty = render("empty"), plain = render("plain", true), decorated = render("decorated", true);
+    auto changed = [](const Image& a, const Image& b, int x) {
+      int count = 0;
+      for (int row = 0; row < 360; ++row)
+        for (int col = x * 80 + 1; col < x * 80 + 79; ++col) {
+          auto p = (row * 640 + col) * 4;
+          if (!std::equal(a.begin() + p, a.begin() + p + 3, b.begin() + p)) ++count;
+        }
+      return count;
+    };
+    for (int x = 0; x < 7; ++x) check(changed(empty, plain, x) > 100, "missing block model");
+    check(changed(plain, decorated, 1) > 100, "missing banner pattern");
+    check(changed(plain, decorated, 2) > 100, "missing pot sherd");
+    std::puts("PASS chest UV, minecart block and offset, fixed models, patterns and visibility");
+    return 0;
+  }
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--occlusion") {
+    // Use 26.1 assets. The fallback pack may not include both glass colors.
+    const auto dir=opts.schematicPath.parent_path();
+    cam.pose={-4,1.52,3.5,0,0};
+    cam.fov=34;
+    using Image=std::vector<uint8_t>;
+    auto render=[&](const std::string& name) {
+      opts.schematicPath=dir/("occlusion_"+name+".nbt");
+      Projection scene(opts);
+      std::vector<Image> frames;
+      for (bool ortho : {false,true}) for (unsigned aa : {1u,2u,4u}) {
+        auto frame=scene.cfg;
+        Quality{}.apply(frame);
+        frame.width=640;frame.height=360;frame.ssaa=aa;
+        auto view=cam.view(scene.bounds);
+        view.orthographic=ortho;
+        view.orthoHalfHeight=2.3f;
+        auto draw=[&]() {
+          tuff::vkc::HeadlessSnapshotStats stats;
+          const uint8_t* pixels=nullptr;
+          std::string error;
+          if (!scene.gpu.draw(frame,view,stats,error,&pixels)) renderFailure(error);
+          return Image(pixels,pixels+640*360*4);
+        };
+        frames.push_back(draw());
+        frame.showEntities=false;
+        const bool hidden=name=="wall";
+        check((draw()==frames.back())==hidden,"wall visibility or hidden entity changed sampling");
+      }
+      return frames;
+    };
+    auto sameTorso=[](const Image& a,const Image& b) {
+      for (int y=160;y<183;++y) {
+        int offset=(y*640+300)*4;
+        if (!std::equal(a.begin()+offset,a.begin()+offset+38*4,b.begin()+offset)) return false;
+      }
+      return true;
+    };
+    const auto plain=render("plain");
+    for (std::string name : {"plain","red","water"}) {
+      auto front=name=="plain" ? plain : render(name);
+      auto rear=render(name+"_rear");
+      for (size_t i=0;i<front.size();++i) {
+        check(front[i]!=rear[i],"rear pane missing from background");
+        check(sameTorso(front[i],rear[i]),"rear pane leaked onto entity");
+        if (name!="plain") check(!sameTorso(front[i],plain[i]),"front medium missing on entity");
+      }
+    }
+    render("wall");
+    std::puts("PASS glass, water and opaque wall, perspective/ortho, 1/4/16 spp");
     return 0;
   }
   Projection scene(opts);

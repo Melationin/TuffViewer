@@ -43,7 +43,7 @@ struct SchematicRegionData {
 struct LoadedSchematic {
   SchematicMeta meta;
   std::vector<SchematicRegionData> regions;
-  std::vector<SchematicSign> signs;
+  std::vector<SchematicBlockDetail> signs;
   std::vector<SchematicEntity> entities;
 };
 

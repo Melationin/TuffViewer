@@ -31,7 +31,8 @@ foreach($withOidn in @($true,$false)){
   if($LASTEXITCODE){throw 'Staging failed'}
   $items=Get-ChildItem -LiteralPath $payload -Recurse -File
   $shaders=@($items | Where-Object Extension -eq '.spv')
-  if ($shaders.Count -ne (8+[int]$withOidn) -or
+  if ($shaders.Count -ne (10+[int]$withOidn) -or
+      'dda_entities_single.spv' -notin $shaders.Name -or 'dda_entities_multi.spv' -notin $shaders.Name -or
       'pathtrace_parallel.comp.spv' -notin $shaders.Name -or 'path_query_parallel.comp.spv' -notin $shaders.Name -or
       ('path_oidn_guides.comp.spv' -in $shaders.Name) -ne $withOidn -or
       (Test-Path -LiteralPath "$payload\oidn") -ne $withOidn){throw "Unexpected resources for $edition"}

@@ -1114,19 +1114,24 @@ bool loadLitematicStreamingToRaymarch(const std::filesystem::path& path,
               parseEntities(stream, outMeta.entities);
             } else if (withDetails && ft == 9 && keyBuf == "TileEntities" &&
                        (job.palette.empty() || std::any_of(job.palette.begin(), job.palette.end(),
-                          [&](uint16_t sid) { return baker.blockNameOf(sid).ends_with("_sign"); }))) {
-              parseSignTileEntitiesList(stream, outMeta.signs);
+                          [&](uint16_t sid) {
+                            auto name=baker.blockNameOf(sid);
+                            return name.ends_with("_sign") || name.ends_with("_banner") || name=="decorated_pot" || name.ends_with(":decorated_pot");
+                          }))) {
+              parseBlockDetails(stream, outMeta.signs);
             } else {
               stream.skipPayload(ft, 2);
             }
           }
 
           if (hasPos && hasSize && (entityStart < outMeta.entities.size() || signStart < outMeta.signs.size())) {
+            // Entity Pos uses Position directly. Only block entities are
+            // relative to the minimum corner when Size has negative axes.
+            for (auto i=entityStart; i<outMeta.entities.size(); ++i)
+              translateEntity(outMeta.entities[i],job.ox,job.oy,job.oz);
             const int x = job.ox + (job.sx < 0 ? job.sx + 1 : 0);
             const int y = job.oy + (job.sy < 0 ? job.sy + 1 : 0);
             const int z = job.oz + (job.sz < 0 ? job.sz + 1 : 0);
-            for (auto i=entityStart; i<outMeta.entities.size(); ++i)
-              translateEntity(outMeta.entities[i], x,y,z);
             for (auto i=signStart; i<outMeta.signs.size(); ++i) {
               auto& sign = outMeta.signs[i];
               sign.x += x; sign.y += y; sign.z += z;

@@ -121,6 +121,8 @@ bool parseEntityCompound(Reader& s,
       out.showArms = (s.readIntByType(t) != 0);
     } else if (keyBuf == "Small" && StreamNbt::isIntType(t)) {
       out.smallArmorStand = (s.readIntByType(t) != 0);
+    } else if (keyBuf == "ChestedHorse" && StreamNbt::isIntType(t)) {
+      out.chestedHorse = s.readIntByType(t) != 0;
     } else if (keyBuf == "Sheared" && StreamNbt::isIntType(t)) {
       out.sheared = (s.readIntByType(t) != 0);
     } else if (keyBuf == "Size" && StreamNbt::isIntType(t)) {
@@ -204,13 +206,25 @@ bool parseEntityCompound(Reader& s,
         else if (keyBuf == "RightLeg") { readFloat3List(s, pt, out.poseRightLeg); out.hasCustomPose = true; }
         else s.skipPayload(pt, 4);
       }
-    } else if ((keyBuf == "block_state" || keyBuf == "BlockState") && t == 10u) {
+    } else if (keyBuf == "DisplayOffset" && StreamNbt::isIntType(t)) {
+      out.cartDisplayOffset = int32_t(s.readIntByType(t));
+    } else if (keyBuf == "Fuel" && StreamNbt::isIntType(t)) {
+      out.cartHasFuel = s.readIntByType(t)>0;
+    } else if ((keyBuf == "block_state" || keyBuf == "BlockState" || keyBuf == "DisplayState") && t == 10u) {
+      const bool cart = keyBuf == "DisplayState";
       while (true) {
         const uint8_t bt = s.readU8();
         if (bt == 0u) break;
         s.readString(keyBuf);
         if (keyBuf == "Name" && bt == 8u) {
           s.readString(out.blockStateName);
+        } else if (cart && keyBuf == "Properties" && bt == 10u) {
+          while (auto pt=s.readU8()) {
+            s.readString(keyBuf);
+            if (pt!=8u) { s.skipPayload(pt,5); continue; }
+            s.readString(valBuf);
+            out.cartDisplayProperties.emplace_back(keyBuf,valBuf);
+          }
         } else {
           s.skipPayload(bt, 4);
         }
@@ -341,16 +355,17 @@ inline void translateEntity(SchematicEntity& e, int x, int y, int z) {
 // Vanilla structures put the position outside the block entity. Sponge v3
 // puts the front/back compounds inside Data. Accept either field order.
 template<class Reader>
-bool readSign(Reader& r, SchematicSign& sign, bool externalPos=false, bool nested=false) {
+bool readBlockDetail(Reader& r, SchematicBlockDetail& sign, bool externalPos=false, bool nested=false) {
   bool pos[3]{}, valid = true;
   std::string k, v;
   while (auto t = r.readU8()) {
     r.readString(k);
     if ((k=="id" || k=="Id") && t==8) {
       r.readString(v);
-      valid = v.find("sign") != std::string::npos || v=="Sign";
+      valid = v.find("sign") != std::string::npos || v=="Sign" ||
+              v.ends_with("banner") || v.ends_with("decorated_pot");
     } else if (!nested && k=="Data" && t==10) {
-      readSign(r,sign,true,true);
+      readBlockDetail(r,sign,true,true);
     } else if ((k=="Pos" || k=="pos") && (t==11 || t==9)) {
       const auto elem = t==11 ? uint8_t(3) : r.readU8();
       const int n = r.readI32();
@@ -363,6 +378,29 @@ bool readSign(Reader& r, SchematicSign& sign, bool externalPos=false, bool neste
     } else if ((k=="x" || k=="y" || k=="z") && StreamNbt::isIntType(t)) {
       (k=="x" ? sign.x : k=="y" ? sign.y : sign.z) = int32_t(r.readIntByType(t));
       pos[k[0]-'x']=true;
+    } else if (k=="sherds" && t==9) {
+      const auto type=r.readU8();
+      const int count=r.readI32();
+      if(count<0) throw NbtStreamError("Invalid pot decorations");
+      for(int i=0;i<count;++i) {
+        if(type==8 && i<4) r.readString(sign.sherds[i]);
+        else r.skipPayload(type,4);
+      }
+    } else if (k=="patterns" && t==9) {
+      const auto type=r.readU8();
+      const int count=r.readI32();
+      if(count<0) throw NbtStreamError("Invalid banner patterns");
+      for(int i=0;i<count;++i) {
+        if(type!=10 || i>=16) {r.skipPayload(type,4);continue;}
+        std::string pattern,color;
+        while(auto field=r.readU8()) {
+          r.readString(k);
+          if(field==8 && k=="pattern") r.readString(pattern);
+          else if(field==8 && k=="color") r.readString(color);
+          else r.skipPayload(field,5);
+        }
+        if(!pattern.empty()) sign.patterns.emplace_back(std::move(pattern),std::move(color));
+      }
     } else if ((k=="front_text" || k=="back_text") && t==10) {
       auto& face = k=="front_text" ? sign.front : sign.back;
       parseSignTextCompound(r,face,k,v);
@@ -374,17 +412,18 @@ bool readSign(Reader& r, SchematicSign& sign, bool externalPos=false, bool neste
     else r.skipPayload(t,3);
   }
   return valid && (externalPos || (pos[0] && pos[1] && pos[2])) &&
-         (sign.front.hasAnyText() || sign.back.hasAnyText());
+         (sign.front.hasAnyText() || sign.back.hasAnyText() || !sign.patterns.empty() ||
+          std::any_of(sign.sherds.begin(),sign.sherds.end(),[](const auto& id){return !id.empty();}));
 }
 
-inline void parseSignTileEntitiesList(auto& r, std::vector<SchematicSign>& dest) {
+inline void parseBlockDetails(auto& r, std::vector<SchematicBlockDetail>& dest) {
   const auto type = r.readU8();
   const auto count = r.readI32();
   if (count < 0) throw NbtStreamError("Invalid block entity count");
   for (int i=0; i<count; ++i) {
     if (type!=10) { r.skipPayload(type,2); continue; }
-    SchematicSign sign;
-    if (readSign(r,sign)) dest.push_back(std::move(sign));
+    SchematicBlockDetail sign;
+    if (readBlockDetail(r,sign)) dest.push_back(std::move(sign));
   }
 }
 

@@ -573,7 +573,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
   auto& assets = scene.assets;
 
   std::vector<SchematicEntity> entities;
-  std::vector<SchematicSign> signs;
+  std::vector<SchematicBlockDetail> signs;
   const std::wstring schExt = lowerExt(opts.schematicPath);
   progress.set(LoadProgress::Decode);
   if (schExt == L".litematic") {
@@ -641,7 +641,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
   progress.set(LoadProgress::Atlas);
   if (withDetails && !entities.empty()) preInternEntityBlockStates(entities,*baker);
   assets = baker->finalizeAssetPack(withDetails);
-  if (withDetails && (!entities.empty() || hasAnyInternedSignState(*baker))) {
+  if (withDetails && (!entities.empty() || hasAnyInstancedBlock(*baker))) {
     scene.details = buildEntityRenderScene(entities, signs, rmData, *baker, assets,
         (double(bMinX)+bMaxX+1)/2, (double(bMinY)+bMaxY+1)/2, (double(bMinZ)+bMaxZ+1)/2, progress);
     // The instanced pass owns the entire sign, including its post and glyphs.

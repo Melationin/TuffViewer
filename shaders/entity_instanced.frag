@@ -19,9 +19,6 @@ layout(std140, set = 0, binding = 0) uniform FrameUniforms {
 layout(set = 0, binding = 2) uniform sampler2DArray uEntityTex;
 layout(set = 0, binding = 3) uniform sampler2DArray uBlockTex;
 
-layout(std430, set = 0, binding = 4) readonly buffer OutDepthBuf {
-    vec4 outDepthTrans[];
-};
 
 layout(set = 0, binding = 5) uniform sampler2D uLightmap;
 
@@ -96,6 +93,20 @@ void main() {
 
     vec4 tint = unpackUnorm4x8(vTintRgba);
     vec3 albedo = texel.rgb * tint.rgb;
+    if ((vFlags & 32u) != 0u) {
+        // Static portal layers in view space, continuous across adjacent blocks.
+        if (dot(vWorldRel, vNormal) >= 0.0) discard;
+        vec3 ray = normalize(vWorldRel);
+        vec2 uv = ray.xy + vec2(0.4, 0.75) * ray.z;
+        albedo = vec3(0.008, 0.014, 0.022);
+        for (int i = 0; i < 8; ++i) {
+            uv = mat2(0.8, 0.6, -0.6, 0.8) * uv + vec2(0.37, 0.17);
+            vec2 st = fract(uv * (3.5 - 0.4 * float(i)));
+            vec3 tc = vec3(vUvRect.xy + st * vUvRect.zw, float(vTexLayer));
+            albedo += textureLod(uEntityTex, tc, 0.0).rgb *
+                      mix(vec3(0.02, 0.10, 0.13), vec3(0.24, 0.54, 0.40), float(i) / 7.0);
+        }
+    }
 
     // Flip normal on back-facing double-sided triangles so thin parts shade smoothly
     vec3 n = normalize(vNormal);
@@ -132,15 +143,6 @@ void main() {
     float fogFactor = clamp((cylDist - fogStart) / (fogEnd - fogStart), 0.0, 1.0);
     fogFactor *= fogFactor;
     lit = mix(lit, ubo.fogColor.rgb, fogFactor);
-
-    // If entity fragment sits behind a translucent glass/water layer, composite the glass layer on top!
-    uint px = min(uint(gl_FragCoord.x), pc.width - 1u);
-    uint py = min(uint(gl_FragCoord.y), pc.bandRows - 1u);
-    vec4 dt = outDepthTrans[py * pc.width + px];
-    if (dt.y > 0.0 && gl_FragCoord.z < dt.y) {
-        vec4 glass = unpackUnorm4x8(floatBitsToUint(dt.z));
-        lit = glass.rgb + glass.a * lit;
-    }
 
     // Each surviving sample is opaque. A second multiplication by the
     // coverage during resolve would leave translucent holes on opaque skies.

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1149,10 +1150,52 @@ glm::mat4 itemFrameFacingMatrix(int32_t facing) {
   }
 }
 
-struct alignas(16) PendingInstance {
-  EntityInstanceGpu gpu{};
-  uint32_t templateId = 0;
-  enum Group { Entity, Block, Sign } group = Entity;
+struct PendingInstance {
+  EntityPlacement placement;
+  uint32_t templateId, bucket;
+};
+static_assert(sizeof(PendingInstance) == 24);
+
+// Compare the exact IEEE bit patterns, including signed zero. A hash collision
+// must never merge two orientations, UV rectangles, tints or glyph flags.
+struct StyleHash {
+  size_t operator()(const EntityStyle& style) const noexcept {
+    size_t hash = 0;
+    for (uint32_t word : std::bit_cast<std::array<uint32_t,20>>(style))
+      hash = hash * 16777619u ^ word;
+    return hash;
+  }
+};
+struct StyleEqual {
+  bool operator()(const EntityStyle& a, const EntityStyle& b) const noexcept {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+  }
+};
+
+class StylePalette {
+  std::unordered_map<EntityStyle,uint32_t,StyleHash,StyleEqual> ids_;
+  // Short runs of identical block models can skip hashing the entire style.
+  std::array<uint32_t,1024> last_{};
+
+ public:
+  std::vector<EntityStyle> styles;
+
+  uint32_t intern(uint32_t mesh, const EntityStyle& style) {
+    auto& last = last_[(mesh * 31u + style.texLayer) % last_.size()];
+    if (last && StyleEqual{}(styles[last-1], style)) return last-1;
+
+    uint32_t id = uint32_t(styles.size());
+    // Bound hash-table overhead for scenes with many unique entity poses.
+    // Extra styles still get full palette entries, even on a cache miss.
+    if (ids_.size() < 65536) {
+      id = ids_.try_emplace(style, id).first->second;
+    } else if (auto it = ids_.find(style); it != ids_.end()) {
+      id = it->second;
+    }
+    if (id == styles.size()) styles.push_back(style);
+    last = id + 1;
+    return id;
+  }
 };
 
 // ============================================================================
@@ -1423,7 +1466,7 @@ void lookupSignDyeRgb(const std::string& colorName, uint8_t& r, uint8_t& g, uint
 }
 
 std::string extractStateProp(std::string_view stateDesc, std::string_view propKey) {
-  const size_t br = stateDesc.find('[');
+  const size_t br = stateDesc.find_first_of("[|");
   if (br == std::string_view::npos) return {};
   std::string_view body = stateDesc.substr(br + 1);
   if (!body.empty() && body.back() == ']') body.remove_suffix(1);
@@ -1584,6 +1627,36 @@ uint16_t cartDisplayState(ModelBaker& baker, const SchematicEntity& e, std::stri
 
 } // namespace
 
+bool buildStaticDetailMesh(const std::string& name, std::string_view state, std::string& skin,
+                           std::vector<BakedQuadGpu>& faces) {
+  if (name != "bell" && name != "conduit" && name != "decorated_pot" && !name.ends_with("_skull") &&
+      (!name.ends_with("_head") || name == "piston_head")) return false;
+  EntityRenderScene scene;
+  TemplateLibrary lib(scene);
+  auto collect = [&](uint32_t id, const glm::mat4& model, const char* path) {
+    skin = std::string("entity/") + path;
+    const auto& mesh = scene.templates[id];
+    for (uint32_t i = 0; i < mesh.indexCount / 6; ++i) {
+      auto& q = faces.emplace_back();
+      for (int j = 0; j < 4; ++j) {
+        const auto& v = scene.vertices[mesh.vertexOffset + 4*i + j];
+        const auto p = model * glm::vec4(v.pos[0], v.pos[1], v.pos[2], 1);
+        for (int axis = 0; axis < 3; ++axis) q.pos[j][axis] = p[axis];
+        std::copy_n(v.uv, 2, q.uv[j]);
+      }
+    }
+  };
+  if (name == "decorated_pot") {
+    auto side = [&](uint32_t id, const glm::mat4& transform, int) {
+      collect(id, transform, "decorated_pot/decorated_pot_side");
+    };
+    emitPotSides(lib,glm::translate(glm::mat4(1),glm::vec3(.5f,0,.5f)),side);
+  } else {
+    emitHeadOrBody(name, state, {.5f,0,.5f}, lib, collect);
+  }
+  return !faces.empty();
+}
+
 void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, ModelBaker& baker) {
   if (entities.empty()) return;
   // Always intern birch_planks for item frame wooden borders
@@ -1621,7 +1694,7 @@ void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, Mo
 bool hasAnyInstancedBlock(const ModelBaker& baker) {
   const uint32_t n = baker.internedStateCount();
   for (uint32_t sid = 1u; sid < n; ++sid) {
-    if (isInstancedBlock(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
+    if (!baker.detailBaked(sid) && isInstancedBlock(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
       return true;
     }
   }
@@ -1656,33 +1729,29 @@ EntityRenderScene buildEntityRenderScene(
 
   std::unordered_map<std::string,TexSlice> bannerCache;
   std::unordered_map<std::string, PaintingVariant> paintings;
+  StylePalette palette;
+  uint32_t groupFlags = 0;
+  auto emit = [&](uint32_t tplId, const glm::mat4& model, const float* uv, uint32_t layer,
+                  uint32_t tint, uint32_t flags) {
+    EntityStyle style;
+    std::memcpy(style.columns, &model[0][0], sizeof(style.columns));
+    std::memcpy(style.uvRect, uv, sizeof(style.uvRect));
+    style.texLayer = layer;
+    style.tintRgba = tint;
+    style.flags = flags | groupFlags;
+    style.w = model[3][3];
+    const auto id = palette.intern(tplId, style);
+    pending.push_back({{model[3][0],model[3][1],model[3][2],id},tplId,0});
+  };
   auto emitEntityInst = [&](uint32_t tplId, const glm::mat4& modelMat, const TexSlice& tex,
                             uint32_t tint = 0xFFFFFFFFu, uint32_t flags = 0u) {
-    PendingInstance pi{};
-    pi.templateId = tplId;
-    std::memcpy(pi.gpu.model, &modelMat[0][0], sizeof(pi.gpu.model));
-    std::memcpy(pi.gpu.uvRect, tex.uvRect, sizeof(pi.gpu.uvRect));
-    pi.gpu.texLayer = tex.layer;
-    pi.gpu.tintRgba = tint;
-    pi.gpu.flags = flags;
-    pi.gpu.pad0 = 0u;
-    pending.push_back(pi);
+    emit(tplId, modelMat, tex.uvRect, tex.layer, tint, flags);
   };
 
   auto emitBlockInst = [&](uint32_t tplId, const glm::mat4& modelMat, uint32_t blockTexLayer,
                            uint32_t tint = 0xFFFFFFFFu, uint32_t flags = 0u) {
-    PendingInstance pi{};
-    pi.templateId = tplId;
-    std::memcpy(pi.gpu.model, &modelMat[0][0], sizeof(pi.gpu.model));
-    pi.gpu.uvRect[0] = 0.0f;
-    pi.gpu.uvRect[1] = 0.0f;
-    pi.gpu.uvRect[2] = 1.0f;
-    pi.gpu.uvRect[3] = 1.0f;
-    pi.gpu.texLayer = blockTexLayer;
-    pi.gpu.tintRgba = tint;
-    pi.gpu.flags = flags | 4u; // bit 2 = sample uBlockTex!
-    pi.gpu.pad0 = 0u;
-    pending.push_back(pi);
+    constexpr float fullUv[] = {0, 0, 1, 1};
+    emit(tplId, modelMat, fullUv, blockTexLayer, tint, flags | 4u);
   };
 
   // Emit either a 2D extruded item sprite OR a 3D baked mini-block at the given world transform
@@ -2456,8 +2525,9 @@ EntityRenderScene buildEntityRenderScene(
     emitEntityInst(buildFallbackBoxTpl(lib), mobMat, fbTex);
   }
 
-  // Emit hardware-instanced sign boards + sign text glyphs (all in the exact same 1 MDI draw call!)
-  size_t firstSign = pending.size();
+  // Emission order already separates entities, fixed block models and signs.
+  const size_t firstBlock = pending.size();
+  size_t firstSign = firstBlock;
   size_t renderedSignBoardCount = 0;
   if (anyDetailStates || !signs.empty()) {
     progress.set(LoadProgress::Signs);
@@ -2471,9 +2541,24 @@ EntityRenderScene buildEntityRenderScene(
     // 2. Fast palette-filtered scan of rmWorld to locate models, even if no NBT was saved
     const uint32_t nStates = baker.internedStateCount();
     std::vector<uint8_t> isDetailSid(nStates, 0u);
-    for (uint32_t sid = 1u; sid < nStates; ++sid) {
-      if (isInstancedBlock(stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid))))) {
-        isDetailSid[sid] = 1u;
+    // Texture layers and template IDs belong to this scene. Only allocate a
+    // model slot for sign states, and populate it on the first placement.
+    struct SignModel {
+      glm::mat4 rotation;
+      TexSlice texture;
+      uint32_t mesh;
+      bool wall, hanging;
+    };
+    std::vector<uint32_t> signSlot(nStates, UINT32_MAX);
+    std::vector<std::optional<SignModel>> signModels;
+    for (uint32_t sid = 0; sid < nStates; ++sid) {
+      const auto name = stripNamespace(baker.blockNameOf(static_cast<uint16_t>(sid)));
+      if (isSignBlockShortName(name)) {
+        signSlot[sid] = static_cast<uint32_t>(signModels.size());
+        signModels.emplace_back();
+        isDetailSid[sid] = 1;
+      } else if (!baker.detailBaked(sid) && isInstancedBlock(name)) {
+        isDetailSid[sid] = 1;
       }
     }
 
@@ -2580,18 +2665,39 @@ EntityRenderScene buildEntityRenderScene(
       }
     }
 
+    // Overhanging meshes and view-dependent materials still use rasterization.
+    // Cache their local placements, never the pattern or sherd data of a specific position.
+    struct LocalPart { uint32_t mesh; glm::mat4 transform; TexSlice texture; uint32_t tint, flags; };
+    std::vector<std::vector<LocalPart>> localParts(nStates);
     bool hasSigns = false;
-
     for (const auto& ps : placedDetails) {
-      const auto name=stripNamespace(baker.blockNameOf(ps.sid));
-      if (isSignBlockShortName(name)) { hasSigns = true; continue; }
-      const auto it=detailByPos.find(packBlockPosKey(ps.x,ps.y,ps.z));
-      const auto* data=it==detailByPos.end()?nullptr:it->second;
+      if (signSlot[ps.sid] != UINT32_MAX) { hasSigns = true; continue; }
       const glm::vec3 base(float(ps.x+.5-originX),float(ps.y-originY),float(ps.z+.5-originZ));
-      emitBlockDetail(name,baker.stateDescriptionOf(ps.sid),base,data,atlas,lib,bannerCache,emitEntityInst);
+      if (!detailByPos.empty()) {
+        const auto it = detailByPos.find(packBlockPosKey(ps.x,ps.y,ps.z));
+        if (it != detailByPos.end()) {
+          emitBlockDetail(stripNamespace(baker.blockNameOf(ps.sid)), baker.stateDescriptionOf(ps.sid),
+                          base, it->second, atlas, lib, bannerCache, baker.potSidesBaked(ps.sid), emitEntityInst);
+          continue;
+        }
+      }
+      auto& parts = localParts[ps.sid];
+      if (parts.empty()) {
+        auto collect = [&](uint32_t mesh, const glm::mat4& mat, const TexSlice& tex,
+                           uint32_t tint = 0xffffffffu, uint32_t flags = 0u) {
+          parts.push_back({mesh,mat,tex,tint,flags});
+        };
+        emitBlockDetail(stripNamespace(baker.blockNameOf(ps.sid)), baker.stateDescriptionOf(ps.sid),
+                        glm::vec3(0), nullptr, atlas, lib, bannerCache, baker.potSidesBaked(ps.sid), collect);
+      }
+      for (const auto& part : parts) {
+        glm::mat4 model = part.transform;
+        model[3] += glm::vec4(base,0);
+        emitEntityInst(part.mesh, model, part.texture, part.tint, part.flags);
+      }
     }
-    for (size_t i=firstSign;i<pending.size();++i) pending[i].group=PendingInstance::Block;
-    firstSign=pending.size();
+    firstSign = pending.size();
+    groupFlags = 8u; // sign boards and their text
 
     std::optional<SignFontAtlas> fontAtlas;
     if (hasSigns) fontAtlas.emplace(atlas, baker.jar());
@@ -2669,12 +2775,9 @@ EntityRenderScene buildEntityRenderScene(
       }
     };
 
-    for (const auto& ps : placedDetails) {
-      const std::string_view blkName = baker.blockNameOf(ps.sid);
-      const std::string_view stateDesc = baker.stateDescriptionOf(ps.sid);
-      const std::string shortBlk = stripNamespace(blkName);
-
-      if (!isSignBlockShortName(shortBlk)) continue;
+    auto buildSignModel = [&](uint16_t sid) -> SignModel {
+      const auto shortBlk = stripNamespace(baker.blockNameOf(sid));
+      const auto stateDesc = baker.stateDescriptionOf(sid);
       const bool isWallHanging = shortBlk.ends_with("_wall_hanging_sign");
       const bool isHanging = !isWallHanging && shortBlk.ends_with("_hanging_sign");
       const bool isWall = !isWallHanging && shortBlk.ends_with("_wall_sign");
@@ -2699,24 +2802,29 @@ EntityRenderScene buildEntityRenderScene(
         rotYDeg = static_cast<float>(rotIdx) * 22.5f;
       }
 
-      const glm::vec3 blockCenterRel(
-          static_cast<float>(static_cast<double>(ps.x) + 0.5 - originX),
-          static_cast<float>(static_cast<double>(ps.y) + 0.5 - originY),
-          static_cast<float>(static_cast<double>(ps.z) + 0.5 - originZ));
-      const glm::mat4 boardRot = glm::rotate(glm::mat4(1.0f), -rotYDeg * kDegToRad, glm::vec3(0, 1, 0));
-      const glm::mat4 baseSignMat = glm::translate(glm::mat4(1.0f), blockCenterRel) * boardRot;
-
-      // 3. Emit instanced sign board mesh with authentic 32x32 wood sign texture!
+      const auto rotation = glm::rotate(glm::mat4(1.0f), -rotYDeg * kDegToRad, glm::vec3(0, 1, 0));
       const std::string signTexPath = (isHanging || isWallHanging)
                                           ? ("assets/minecraft/textures/block/" + wood + "_hanging_sign.png")
                                           : ("assets/minecraft/textures/block/" + wood + "_sign.png");
       const TexSlice signTex = atlas.loadFirstAvailable(
           {signTexPath, "assets/minecraft/textures/block/oak_sign.png"}, 175, 138, 85);
       const uint32_t boardTplId = buildSignBoardTpl(lib, isWall, isHanging, isWallHanging);
-      emitEntityInst(boardTplId, baseSignMat, signTex);
+      return {rotation, signTex, boardTplId, isWall, isHanging || isWallHanging};
+    };
+
+    for (const auto& ps : placedDetails) {
+      const auto slot = signSlot[ps.sid];
+      if (slot == UINT32_MAX) continue;
+      auto& model = signModels[slot];
+      if (!model) model.emplace(buildSignModel(ps.sid));
+      auto baseSignMat = model->rotation;
+      baseSignMat[3] = glm::vec4(float(ps.x + .5 - originX), float(ps.y + .5 - originY),
+                                 float(ps.z + .5 - originZ), 1.f);
+      emitEntityInst(model->mesh, baseSignMat, model->texture);
       ++renderedSignBoardCount;
 
-      // 4. Emit front & back sign text if a TileEntity exists at this position!
+      // Text, dye and glow belong to the individual block entity.
+      if (detailByPos.empty()) continue;
       auto it = detailByPos.find(packBlockPosKey(ps.x, ps.y, ps.z));
       if (it == detailByPos.end()) continue;
       const SchematicBlockDetail& sign = *it->second;
@@ -2727,11 +2835,11 @@ EntityRenderScene buildEntityRenderScene(
       float backZ = 7.33f / 16.0f;
       float maxLinePx = 90.0f;
       float lineHeightPx = 10.0f;
-      if (isWall) {
+      if (model->wall) {
         boardYCenter = 8.33f / 16.0f;
         frontZ = 1.67f / 16.0f;
         backZ = 0.33f / 16.0f;
-      } else if (isHanging || isWallHanging) {
+      } else if (model->hanging) {
         boardYCenter = 5.0f / 16.0f;
         frontZ = 9.0f / 16.0f;
         backZ = 7.0f / 16.0f;
@@ -2743,7 +2851,7 @@ EntityRenderScene buildEntityRenderScene(
       const glm::mat4 frontMat = baseSignMat * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, boardYCenter - 0.5f, (frontZ - 0.5f) + kZBias));
       emitFace(sign.front, frontMat, maxLinePx, lineHeightPx);
 
-      if (!isWall && sign.back.hasAnyText()) {
+      if (!model->wall && sign.back.hasAnyText()) {
         const glm::mat4 backMat = baseSignMat *
                                   glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, boardYCenter - 0.5f, (backZ - 0.5f) - kZBias)) *
                                   glm::rotate(glm::mat4(1.0f), 180.0f * kDegToRad, glm::vec3(0, 1, 0));
@@ -2753,35 +2861,55 @@ EntityRenderScene buildEntityRenderScene(
   }
 
   scene.signCount = static_cast<uint32_t>(renderedSignBoardCount);
-  for (size_t n = firstSign; n < pending.size(); ++n) {
-    pending[n].gpu.flags |= 8u;
-    pending[n].group=PendingInstance::Sign;
-  }
-  // Sort ALL instances by templateId to coalesce into minimal hardware-instanced draw calls!
-  std::sort(pending.begin(), pending.end(), [](const PendingInstance& a, const PendingInstance& b) {
-    if (a.group!=b.group) return a.group<b.group;
-    if (a.templateId != b.templateId) return a.templateId < b.templateId;
-    return a.gpu.texLayer < b.gpu.texLayer;
-  });
-
-  scene.instances.reserve(pending.size());
-  size_t i = 0;
-  while (i < pending.size()) {
-    const uint32_t tid = pending[i].templateId;
-    const uint32_t first = static_cast<uint32_t>(scene.instances.size());
-    const auto group=pending[i].group;
-    while (i < pending.size() && pending[i].templateId == tid && pending[i].group==group) {
-      scene.instances.push_back(pending[i].gpu);
-      ++i;
+  // Sparse counting sort per visibility group. Only occupied (template, layer)
+  // keys need ordering. Scatter directly into the GPU array, preserving emission
+  // order within equal keys and drawing all layers of a template together.
+  scene.instances.prepare(pending.size(), palette.styles);
+  auto batchRange = [&](size_t begin, size_t end) {
+    if (begin == end) return;
+    std::unordered_map<uint64_t, uint32_t> slots;
+    std::vector<std::pair<uint64_t, uint32_t>> keys;
+    std::vector<uint32_t> cursors;
+    for (size_t i = begin; i < end; ++i) {
+      auto& item = pending[i];
+      const uint64_t key = (uint64_t(item.templateId) << 32) | palette.styles[item.placement.style].texLayer;
+      const auto [it, inserted] = slots.try_emplace(key, uint32_t(keys.size()));
+      if (inserted) {
+        keys.emplace_back(key, it->second);
+        cursors.push_back(0);
+      }
+      item.bucket = it->second;
+      ++cursors[item.bucket];
     }
-    const uint32_t count = static_cast<uint32_t>(scene.instances.size()) - first;
-    if (count > 0u && tid < scene.templates.size() && scene.templates[tid].indexCount > 0u) {
-      if (group==PendingInstance::Entity) ++scene.entityBatchCount;
-      if (group==PendingInstance::Block) ++scene.blockBatchCount;
-      scene.batches.push_back({tid, first, count});
-    }
-  }
 
+    std::sort(keys.begin(), keys.end());
+    uint32_t offset = uint32_t(begin);
+    for (size_t i = 0; i < keys.size();) {
+      const uint32_t tid = uint32_t(keys[i].first >> 32);
+      const uint32_t first = offset;
+      do {
+        auto& cursor = cursors[keys[i].second];
+        const uint32_t count = cursor;
+        cursor = offset;
+        offset += count;
+        ++i;
+      } while (i < keys.size() && uint32_t(keys[i].first >> 32) == tid);
+      if (tid < scene.templates.size() && scene.templates[tid].indexCount)
+        scene.batches.push_back({tid, first, offset - first});
+    }
+    for (size_t i = begin; i < end; ++i) {
+      const auto& item = pending[i];
+      scene.instances.write(cursors[item.bucket]++, item.placement);
+    }
+  };
+  batchRange(0, firstBlock);
+  scene.entityBatchCount = uint32_t(scene.batches.size());
+  batchRange(firstBlock, firstSign);
+  scene.blockBatchCount = uint32_t(scene.batches.size()) - scene.entityBatchCount;
+  batchRange(firstSign, pending.size());
+
+  std::printf("[EntityMesher] %zu styles, %zu instance bytes including palette\n",
+              palette.styles.size(), scene.instances.byteSize());
   scene.texAtlas = atlas.finalize();
   scene.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 

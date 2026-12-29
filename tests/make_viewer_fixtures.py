@@ -80,6 +80,16 @@ def block_entity_fixtures():
         save("be_" + name + ".nbt", position("size", (8, 5, 7)) + sequence("palette", palette) +
              sequence("blocks", entries) + sequence("entities", [pos + compound("nbt", cart) + end] if cart else []))
 
+    # Reuse one palette entry for both boards. Only the right sign changes.
+    for label in ("AAAA", "BBBB"):
+        signs = []
+        for x, message in ((2, "LEFT"), (5, label)):
+            face = compound("front_text", sequence("messages", [text("text", message) + end]))
+            signs.append(position("pos", (x, 2, 3)) + tag(3, "state", number(0)) +
+                         compound("nbt", face) + end)
+        save("be_sign_" + label + ".nbt", position("size", (8, 5, 7)) +
+             sequence("palette", [block("oak_sign", rotation="0", waterlogged="false") + end]) +
+             sequence("blocks", signs) + sequence("entities", []))
     scene("empty")
     for facing in ("north", "south"):
         for name in ("chest", "trapped_chest"):

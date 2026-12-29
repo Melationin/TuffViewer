@@ -244,7 +244,31 @@ void computeSkyAndFogColors(float timeOfDay,
   outHorizonFog = glm::mix(outHorizonFog, sunsetHorizon, twilight * twilight * 0.55f);
 }
 
+// Create a replacement in isolation: failed exports must leave the preview usable.
+struct FrameTargets {
+  VkDevice device;
+  VmaAllocator allocator;
+  uint32_t width, height;
+  AllocatedBuffer outPixelBuffer, readbackBuffer, entityDepthBuffer, profileBuffer;
+  AllocatedImage entityColorMsaa, entityDepthMsaa, entityResolveImg;
+
+  FrameTargets(VkDevice dev, VmaAllocator alloc, uint32_t w, uint32_t h)
+      : device(dev), allocator(alloc), width(w), height(h) {}
+  FrameTargets(const FrameTargets&) = delete;
+  FrameTargets& operator=(const FrameTargets&) = delete;
+  ~FrameTargets() {
+    for (auto* image : {&entityColorMsaa, &entityDepthMsaa, &entityResolveImg}) {
+      if (image->view) vkDestroyImageView(device, image->view, nullptr);
+      if (image->image) vmaDestroyImage(allocator, image->image, image->allocation);
+    }
+    for (auto* buf : {&outPixelBuffer, &readbackBuffer, &entityDepthBuffer, &profileBuffer})
+      if (buf->buffer) vmaDestroyBuffer(allocator, buf->buffer, buf->allocation);
+  }
+};
+
 struct HeadlessCtx {
+  VkPhysicalDeviceLimits limits{};
+  std::unique_ptr<FrameTargets> frame;
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -253,12 +277,13 @@ struct HeadlessCtx {
   float timestampPeriodNs = 1.0f;
   uint64_t timestampMask = ~uint64_t(0);
   bool profileStages = false, shaderClock = false, executableStats = false;
-  AllocatedBuffer profileBuffer;
   VkPipeline detailDda[3]{}; // single, multisample and counter variants, built on demand
   VkPipeline profilePipeline = VK_NULL_HANDLE, singlePipeline = VK_NULL_HANDLE;
   VkPipeline rayProbes[2]{};
   VkPipeline bouncePipeline = VK_NULL_HANDLE, denoisePipeline = VK_NULL_HANDLE;
   bool hasSceneFluids = false, supportsPaths = false;
+  EmissivePalette lightPalette{};
+  bool lightGridReady = false;
   BuiltEmissiveGrid lights;
   BuiltCoarseGrid coarse;
   std::array<AllocatedBuffer,6> pathBuffers{};
@@ -284,12 +309,10 @@ struct HeadlessCtx {
   AllocatedBuffer raymarchVoxelBuffer;
   AllocatedBuffer raymarchLightBuffer;
   AllocatedBuffer uniformBuffer;
-  AllocatedBuffer outPixelBuffer;
 #ifndef TUFF_NO_OIDN
   NeuralFilter neural;
   AllocatedBuffer oidnBuffer;
 #endif
-  AllocatedBuffer readbackBuffer;
 
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -304,9 +327,6 @@ struct HeadlessCtx {
   AllocatedBuffer entityIndirectBuffer;
   AllocatedImage entityTexImage;
   VkSampler entityTexSampler = VK_NULL_HANDLE;
-  AllocatedImage entityColorMsaa;
-  AllocatedImage entityDepthMsaa;
-  AllocatedImage entityResolveImg;
   VkDescriptorSetLayout entitySeedSetLayout = VK_NULL_HANDLE;
   VkPipelineLayout entitySeedPipelineLayout = VK_NULL_HANDLE;
   VkPipeline entitySeedPipeline = VK_NULL_HANDLE;
@@ -316,7 +336,6 @@ struct HeadlessCtx {
   VkDescriptorPool entityDescPool = VK_NULL_HANDLE;
   VkDescriptorSet entitySeedSet = VK_NULL_HANDLE;
   VkDescriptorSet entityDrawSet = VK_NULL_HANDLE;
-  AllocatedBuffer entityDepthBuffer;
   EntityRenderScene details;
   uint32_t rasterSamples = 1;
   std::vector<uint8_t> straightRgba;
@@ -373,24 +392,18 @@ struct HeadlessCtx {
       if (cmdPool != VK_NULL_HANDLE) vkDestroyCommandPool(device, cmdPool, nullptr);
     }
 
-    destroyImg(entityResolveImg);
-    destroyImg(entityDepthMsaa);
-    destroyImg(entityColorMsaa);
+    frame.reset();
     destroyImg(entityTexImage);
     destroyBuf(entityIndirectBuffer);
     destroyBuf(entityInstanceBuffer);
     destroyBuf(entityIndexBuffer);
     destroyBuf(entityVertexBuffer);
-    destroyBuf(entityDepthBuffer);
     destroyImg(blockTexImage);
     destroyImg(lightmapImage);
 #ifndef TUFF_NO_OIDN
     destroyBuf(oidnBuffer);
 #endif
-    destroyBuf(readbackBuffer);
     for (auto& buf : pathBuffers) destroyBuf(buf);
-    destroyBuf(profileBuffer);
-    destroyBuf(outPixelBuffer);
     destroyBuf(uniformBuffer);
     destroyBuf(raymarchLightBuffer);
     destroyBuf(raymarchVoxelBuffer);
@@ -561,12 +574,31 @@ struct HeadlessCtx {
   }
 #endif
 
+  void prepareLightGrid() {
+    // Keep the result across allocation retries and switches between PT backends.
+    if (lightGridReady) return;
+    lights = buildEmissiveLightGrid(lightPalette,rtWorld);
+    coarse = buildCoarseSectionMasks(rtWorld);
+    // Binding 17: one pair of words per coarse cell, then the Sobol directions.
+    static constexpr uint32_t directions[] = {
+#include "sobol_directions.inc"
+    };
+    static_assert(std::size(directions)==114*32);
+    const auto cells = coarse.masks.size();
+    coarse.masks.resize(cells+std::size(directions)/2);
+    std::memcpy(coarse.masks.data()+cells,directions,sizeof directions);
+    lightGridReady = true;
+    lightPalette = {};
+    if (!supportsRayQuery) rtWorld.clearCpuData();
+  }
+
   bool preparePathBuffers(std::string& error) {
     if (!supportsPaths || !pathCapacity) {
       error = "Path tracing requires 15 compute storage buffer bindings.";
       return false;
     }
     if (pathBuffers[0].buffer) return true;
+    prepareLightGrid();
     lightInfo[0] = float(lights.lights.size());
     lightInfo[1] = lights.totalGlobalPower;
     lightInfo[2] = std::max(1.f, float(lights.rawFoundCount)/std::max(1.f,lightInfo[0]));
@@ -736,6 +768,7 @@ struct HeadlessCtx {
 
     supportsPaths = best.props.limits.maxPerStageDescriptorStorageBuffers >= 15 &&
                     best.props.limits.maxDescriptorSetStorageBuffers >= 15;
+    limits = best.props.limits;
     physicalDevice = best.pd;
     queueFamily = best.qFamily;
     timestampPeriodNs = best.props.limits.timestampPeriod;
@@ -1260,6 +1293,11 @@ struct HeadlessCtx {
       return false;
     }
 
+    bindComputeDescriptors();
+    return true;
+  }
+
+  void bindComputeDescriptors() {
     const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
     const VkDescriptorBufferInfo gridInfo{raymarchGridBuffer.buffer, 0, raymarchGridBuffer.size};
     const VkDescriptorBufferInfo maskInfo{raymarchMaskBuffer.buffer, 0, raymarchMaskBuffer.size};
@@ -1269,10 +1307,10 @@ struct HeadlessCtx {
     const VkDescriptorImageInfo texInfo{blockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo lmInfo{lightmapSampler, lightmapImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorBufferInfo lightInfo{raymarchLightBuffer.buffer, 0, raymarchLightBuffer.size};
-    const VkDescriptorBufferInfo depthInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
-    const VkDescriptorBufferInfo outInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
+    const VkDescriptorBufferInfo depthInfo{frame->entityDepthBuffer.buffer, 0, frame->entityDepthBuffer.size};
+    const VkDescriptorBufferInfo outInfo{frame->outPixelBuffer.buffer, 0, frame->outPixelBuffer.size};
 
-    const VkDescriptorBufferInfo profileInfo{profileBuffer.buffer, 0, profileBuffer.size};
+    const VkDescriptorBufferInfo profileInfo{frame->profileBuffer.buffer, 0, frame->profileBuffer.size};
     const VkWriteDescriptorSet writes[] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uboInfo, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &gridInfo, nullptr},
@@ -1290,13 +1328,103 @@ struct HeadlessCtx {
     vkUpdateDescriptorSets(device, profileStages ? 12u : 11u, writes, 0, nullptr);
     if (entityDrawSet) {
       const VkDescriptorImageInfo images[] = {
-          {VK_NULL_HANDLE, entityColorMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-          {VK_NULL_HANDLE, entityDepthMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+          {VK_NULL_HANDLE, frame->entityColorMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+          {VK_NULL_HANDLE, frame->entityDepthMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
       const VkWriteDescriptorSet detailWrites[] = {
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 20, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &images[0], nullptr, nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 21, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &images[1], nullptr, nullptr}};
       vkUpdateDescriptorSets(device, 2, detailWrites, 0, nullptr);
     }
+  }
+
+  bool createAttachments(FrameTargets& dst, std::string& error) {
+    const auto width = dst.width, height = dst.height;
+    auto createAttachment = [&](VkFormat fmt, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+                                VkImageAspectFlags aspect, AllocatedImage& outImg) -> bool {
+      VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+      ici.imageType = VK_IMAGE_TYPE_2D;
+      ici.format = fmt;
+      ici.extent = {width, height, 1};
+      ici.mipLevels = 1;
+      ici.arrayLayers = 1;
+      ici.samples = samples;
+      ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ici.usage = usage;
+      ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      VmaAllocationCreateInfo aci{};
+      aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+      VkResult res = vmaCreateImage(allocator, &ici, &aci, &outImg.image, &outImg.allocation, nullptr);
+      if (res != VK_SUCCESS) {
+        error = "vmaCreateImage(entityAttachment) failed: " + vkResultStr(res);
+        return false;
+      }
+      VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+      ivci.image = outImg.image;
+      ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      ivci.format = fmt;
+      ivci.subresourceRange.aspectMask = aspect;
+      ivci.subresourceRange.levelCount = 1;
+      ivci.subresourceRange.layerCount = 1;
+      res = vkCreateImageView(device, &ivci, nullptr, &outImg.view);
+      if (res != VK_SUCCESS) {
+        error = "vkCreateImageView(entityAttachment) failed: " + vkResultStr(res);
+        return false;
+      }
+      return true;
+    };
+
+    return createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VkSampleCountFlagBits(rasterSamples),
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, dst.entityColorMsaa) &&
+        createAttachment(VK_FORMAT_D32_SFLOAT, VkSampleCountFlagBits(rasterSamples),
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, dst.entityDepthMsaa) &&
+        createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, dst.entityResolveImg);
+  }
+
+  bool allocateFrame(uint32_t w, uint32_t h, bool graphics, std::string& error) {
+    const VkDeviceSize pixels = VkDeviceSize(w)*h;
+    const VkDeviceSize profileBytes = ((VkDeviceSize(w)+7)/8)*((VkDeviceSize(h)+7)/8)*sizeof(DdaGroup);
+    if (pixels > limits.maxStorageBufferRange/(graphics ? 16 : 4) ||
+        (profileStages && profileBytes > limits.maxStorageBufferRange) ||
+        (graphics && (w > limits.maxFramebufferWidth || h > limits.maxFramebufferHeight ||
+                      w > limits.maxImageDimension2D || h > limits.maxImageDimension2D))) {
+      error = "Full frame exceeds Vulkan device limits. Reduce the image dimensions.";
+      return false;
+    }
+    auto next = std::make_unique<FrameTargets>(device, allocator, w, h);
+    constexpr auto mapped = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    if (!createBuffer(pixels*4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, next->outPixelBuffer, error) ||
+        !createBuffer(pixels*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO,
+                      mapped, next->readbackBuffer, error) ||
+        !createBuffer(graphics ? pixels*16 : 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, next->entityDepthBuffer, error) ||
+        (profileStages && !createBuffer(profileBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VMA_MEMORY_USAGE_AUTO, mapped, next->profileBuffer, error)) ||
+        (graphics && !createAttachments(*next, error))) return false;
+
+    // All previous submissions have finished. Rebind before releasing the old images.
+    frame.swap(next);
+    if (entitySeedSet) bindEntityDescriptors();
+    if (descSet) bindComputeDescriptors();
+    return true;
+  }
+
+  bool growPathHistory(uint32_t pixels, std::string& error) {
+    if (pixels <= pathCapacity) return true;
+    if (pathBuffers[0].buffer) {
+      AllocatedBuffer history{};
+      if (!createBuffer(VkDeviceSize(pixels)*32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, history, error)) return false;
+      VkDescriptorBufferInfo info{history.buffer,0,history.size};
+      VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descSet, 12, 0, 1,
+                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info, nullptr};
+      vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+      vmaDestroyBuffer(allocator,pathBuffers[0].buffer,pathBuffers[0].allocation);
+      pathBuffers[0] = history;
+    }
+    pathCapacity = pixels;
     return true;
   }
 
@@ -1328,9 +1456,13 @@ struct HeadlessCtx {
 
   bool createEntityResourcesAndPipelines(EntityRenderScene& scene,
                                          uint32_t width,
-                                         uint32_t bandCapacityRows,
+                                         uint32_t height,
                                          const std::filesystem::path& shaderDir,
                                          std::string& error) {
+    if (scene.instances.byteSize() > limits.maxStorageBufferRange) {
+      error = "Entity instance buffer exceeds Vulkan storage buffer limits.";
+      return false;
+    }
     splitEntityBatches(scene);
     // 1. Upload shared vertex, index, instance, and Multi-Draw Indirect command buffers
     std::vector<VkDrawIndexedIndirectCommand> indirectCmds;
@@ -1357,7 +1489,7 @@ struct HeadlessCtx {
                             VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT,
                             entityIndexBuffer, error) ||
         !uploadDeviceBuffer(scene.instances.data(),
-                            VkDeviceSize(scene.instances.size()) * sizeof(EntityInstanceGpu),
+                            scene.instances.byteSize(),
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
                             entityInstanceBuffer, error) ||
@@ -1539,50 +1671,7 @@ struct HeadlessCtx {
       }
     }
 
-    // 3. Create offscreen band 4x MSAA Color + Depth attachments + 1x Resolve image
-    auto createAttachment = [&](VkFormat fmt, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
-                                VkImageAspectFlags aspect, AllocatedImage& outImg) -> bool {
-      VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-      ici.imageType = VK_IMAGE_TYPE_2D;
-      ici.format = fmt;
-      ici.extent = {width, bandCapacityRows, 1};
-      ici.mipLevels = 1;
-      ici.arrayLayers = 1;
-      ici.samples = samples;
-      ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-      ici.usage = usage;
-      ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      VmaAllocationCreateInfo aci{};
-      aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-      VkResult res = vmaCreateImage(allocator, &ici, &aci, &outImg.image, &outImg.allocation, nullptr);
-      if (res != VK_SUCCESS) {
-        error = "vmaCreateImage(entityAttachment) failed: " + vkResultStr(res);
-        return false;
-      }
-      VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-      ivci.image = outImg.image;
-      ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-      ivci.format = fmt;
-      ivci.subresourceRange.aspectMask = aspect;
-      ivci.subresourceRange.levelCount = 1;
-      ivci.subresourceRange.layerCount = 1;
-      res = vkCreateImageView(device, &ivci, nullptr, &outImg.view);
-      if (res != VK_SUCCESS) {
-        error = "vkCreateImageView(entityAttachment) failed: " + vkResultStr(res);
-        return false;
-      }
-      return true;
-    };
-
-    if (!createAttachment(VK_FORMAT_R8G8B8A8_UNORM, entityMsaaSamples,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, entityColorMsaa) ||
-        !createAttachment(VK_FORMAT_D32_SFLOAT, entityMsaaSamples,
-                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, entityDepthMsaa) ||
-        !createAttachment(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                          VK_IMAGE_ASPECT_COLOR_BIT, entityResolveImg)) {
-      return false;
-    }
+    if (!allocateFrame(width, height, true, error)) return false;
 
     // 4. Create Descriptor Set Layouts, Pipeline Layouts, and Vulkan 1.3 Dynamic Rendering Pipelines
     auto loadShaderMod = [&](const char* spvName, VkShaderModule& outMod) -> bool {
@@ -1821,9 +1910,14 @@ struct HeadlessCtx {
     entitySeedSet = sets[0];
     entityDrawSet = sets[1];
 
+    bindEntityDescriptors();
+    return true;
+  }
+
+  void bindEntityDescriptors() {
     const VkDescriptorBufferInfo uboInfo{uniformBuffer.buffer, 0, uniformBuffer.size};
-    const VkDescriptorBufferInfo pxInfo{outPixelBuffer.buffer, 0, outPixelBuffer.size};
-    const VkDescriptorBufferInfo depInfo{entityDepthBuffer.buffer, 0, entityDepthBuffer.size};
+    const VkDescriptorBufferInfo pxInfo{frame->outPixelBuffer.buffer, 0, frame->outPixelBuffer.size};
+    const VkDescriptorBufferInfo depInfo{frame->entityDepthBuffer.buffer, 0, frame->entityDepthBuffer.size};
     const VkDescriptorBufferInfo instInfo{entityInstanceBuffer.buffer, 0, entityInstanceBuffer.size};
     const VkDescriptorImageInfo entTexInfo{entityTexSampler, entityTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorImageInfo blkTexInfo{blockTexSampler, blockTexImage.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1839,7 +1933,6 @@ struct HeadlessCtx {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, entityDrawSet, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmInfo, nullptr, nullptr},
     };
     vkUpdateDescriptorSets(device, 7, writes, 0, nullptr);
-    return true;
   }
 
   double queryDeviceLocalUsedMB() const {
@@ -1863,8 +1956,6 @@ struct HeadlessCtx {
 
 } // namespace
 
-constexpr uint32_t kMaxBandRows = 1080u;
-
 struct GpuRaymarch::Impl : HeadlessCtx {
   SnapshotPushConstants grid{};
   FrameUniforms previousView{};
@@ -1876,6 +1967,10 @@ struct GpuRaymarch::Impl : HeadlessCtx {
 GpuRaymarch::GpuRaymarch() = default;
 GpuRaymarch::~GpuRaymarch() = default;
 void GpuRaymarch::release() { impl_.reset(); }
+
+bool GpuRaymarch::lightGridReady() const {
+  return impl_ && impl_->lightGridReady;
+}
 
 bool GpuRaymarch::rayTracingReady(bool hardware) const {
   return impl_ && (hardware ? impl_->rtPipeline : impl_->bouncePipeline);
@@ -1973,66 +2068,34 @@ bool GpuRaymarch::upload(
                                ctx.raymarchLightBuffer, outError)) {
     return false;
   }
-  // Immediately release CPU-side raymarch arrays now that all GPU buffers are resident!
-  if (ctx.supportsPaths && cfg.allowPathTracing) {
-    progress.set(LoadProgress::Lighting);
-    ctx.lights = buildEmissiveLightGrid(assets,rmWorld);
-    ctx.coarse = buildCoarseSectionMasks(rmWorld);
-    // Binding 17: one pair of words per coarse cell, then the Sobol directions.
-    static constexpr uint32_t directions[] = {
-#include "sobol_directions.inc"
-    };
-    static_assert(std::size(directions)==114*32);
-    const auto cells = ctx.coarse.masks.size();
-    ctx.coarse.masks.resize(cells+std::size(directions)/2);
-    std::memcpy(ctx.coarse.masks.data()+cells,directions,sizeof directions);
-    ctx.pathCapacity = cfg.width * std::min<uint32_t>(cfg.height,kMaxBandRows);
-  }
-  if (ctx.supportsRayQuery && cfg.allowPathTracing) {
-    std::vector<uint32_t>().swap(rmWorld.brickLights);
-    ctx.rtWorld=std::move(rmWorld);
-    ctx.rtBlocks=assets.blockInfos;
-    ctx.rtQuads=assets.bakedQuads;
-  }
-  rmWorld.clearCpuData();
   ctx.grid = {rmWorld.minSecX, rmWorld.minSecY, rmWorld.minSecZ,
               rmWorld.dimSecX, rmWorld.dimSecY, rmWorld.dimSecZ, 1024u};
+  if (ctx.supportsPaths && cfg.allowPathTracing) {
+    progress.set(LoadProgress::Lighting);
+    ctx.lightPalette = prepareEmissivePalette(assets);
+    ctx.pathCapacity = uint32_t(std::min<uint64_t>(uint64_t(cfg.width)*cfg.height, ctx.limits.maxStorageBufferRange/32));
+    // Software PT and hardware acceleration share one packed voxel grid.
+    // Per-voxel light samples already live on the GPU and aren't needed here.
+    std::vector<uint32_t>().swap(rmWorld.brickLights);
+    ctx.rtWorld = std::move(rmWorld);
+    if (ctx.supportsRayQuery) {
+      ctx.rtBlocks = assets.blockInfos;
+      ctx.rtQuads = assets.bakedQuads;
+    }
+  }
+  rmWorld.clearCpuData();
   ctx.hasBrickLights = hasBrickLights;
 
-  // Allocate only a single row-band buffer (<= 1080 rows, <= 128 MB even at 32K!) and stream directly to PNG
-  const uint32_t bandCapacityRows = std::min<uint32_t>(cfg.height, kMaxBandRows);
   outStats.shaderClock = ctx.shaderClock;
-  if (ctx.profileStages) {
-    const VkDeviceSize bytes = VkDeviceSize((cfg.width+7)/8) * ((bandCapacityRows+7)/8) * sizeof(DdaGroup);
-    if (!ctx.createBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
-                          VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
-                          ctx.profileBuffer, outError)) return false;
-  }
-  const VkDeviceSize maxBandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandCapacityRows) * 4ull;
-  if (!ctx.createBuffer(sizeof(FrameUniforms),
-                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+  if (!ctx.createBuffer(sizeof(FrameUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                         VMA_MEMORY_USAGE_AUTO,
                         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
-                        ctx.uniformBuffer, outError) ||
-      !ctx.createBuffer(maxBandBytes,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0,
-                        ctx.outPixelBuffer, outError) ||
-      !ctx.createBuffer(maxBandBytes,
-                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VMA_MEMORY_USAGE_AUTO,
-                        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
-                        ctx.readbackBuffer, outError)) {
-    return false;
-  }
-
-  // The descriptor stays valid with a small unused buffer in block-only scenes.
-  if (!ctx.createBuffer(graphics ? maxBandBytes * 4 : 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, ctx.entityDepthBuffer, outError)) return false;
+                        ctx.uniformBuffer, outError)) return false;
+  if (!graphics && !ctx.allocateFrame(cfg.width, cfg.height, false, outError)) return false;
   if (graphics) {
     progress.set(LoadProgress::Graphics);
     const auto dir = resolveSnapshotShaderPath(cfg.shaderDir).parent_path();
-    if (!ctx.createEntityResourcesAndPipelines(*details, cfg.width, bandCapacityRows, dir, outError))
+    if (!ctx.createEntityResourcesAndPipelines(*details, cfg.width, cfg.height, dir, outError))
       return false;
     details->clearCpuData();
     ctx.details = std::move(*details);
@@ -2053,13 +2116,20 @@ bool GpuRaymarch::upload(
 bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,
                        HeadlessSnapshotStats& outStats, std::string& outError,
                        const uint8_t** pixels) {
-  if (!impl_ || !impl_->pipeline || !cfg.width || !cfg.height ||
-      (pixels && cfg.height > kMaxBandRows) ||
-      VkDeviceSize(cfg.width) * std::min(cfg.height, kMaxBandRows) * 4 > impl_->outPixelBuffer.size) {
+  if (!impl_ || !impl_->pipeline || !cfg.width || !cfg.height) {
     outError = "Invalid render dimensions or uninitialized GPU scene.";
     return false;
   }
   auto& ctx = *impl_;
+  const VkDeviceSize pixelCount = VkDeviceSize(cfg.width)*cfg.height;
+  if (cfg.rayTracing && pixelCount > ctx.limits.maxStorageBufferRange/32) {
+    outError = "Full-frame path history exceeds Vulkan storage limits. Reduce the image dimensions.";
+    return false;
+  }
+  if (cfg.width > ctx.frame->width || cfg.height > ctx.frame->height) {
+    if (!ctx.allocateFrame(cfg.width,cfg.height,ctx.entityDrawSet != VK_NULL_HANDLE,outError)) return false;
+    ctx.historyValid = ctx.entityCacheValid = ctx.guidesValid = false;
+  }
   const auto* entityScene = &ctx.details;
   const uint32_t firstBatch = cfg.showEntities ? 0u : entityScene->entityBatchCount;
   const uint32_t lastBatch = cfg.showSigns ? uint32_t(entityScene->batches.size())
@@ -2090,6 +2160,10 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     if (cfg.hardwareRT && cfg.slice.enabled) {
       outError="Hardware ray queries require an unsliced scene."; return false;
     }
+    if (pixelCount > ctx.pathCapacity && ctx.pathCapacity) {
+      if (!ctx.growPathHistory(uint32_t(pixelCount),outError)) return false;
+      ctx.historyValid = ctx.guidesValid = false;
+    }
     if (!prepareRayTracing(outError,cfg.hardwareRT)) return false;
     outStats.rtTriangles=ctx.rtTriangles;
     outStats.rtMeshMs=ctx.rtMeshMs;
@@ -2098,7 +2172,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     outStats.rtPeak=ctx.rtPeak;
   }
   if (cfg.profileGroups && (!ctx.profilePipeline || !pixels || clampedSsaa != 1 ||
-                            profileCount*sizeof(DdaGroup) > ctx.profileBuffer.size)) {
+                            profileCount*sizeof(DdaGroup) > ctx.frame->profileBuffer.size)) {
     outError = "DDA counters require profiling at upload and a single-sample preview.";
     return false;
   }
@@ -2259,7 +2333,6 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
   std::memcpy(ctx.uniformBuffer.info.pMappedData, &ubo, sizeof(ubo));
   vmaFlushAllocation(ctx.allocator, ctx.uniformBuffer.allocation, 0, sizeof(ubo));
 
-  // Tile vertically into <= 1080-row bands (prevents Windows 2s TDR AND streams gigapixel 32K/64K PNGs with low VRAM/RAM!)
   StreamingImageWriter imgWriter;
   if (!pixels && !imgWriter.begin(view.outputPath, cfg.width, cfg.height)) {
     outError = "Failed to initialize streaming PNG writer: " + view.outputPath.string();
@@ -2268,7 +2341,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
 
   const uint32_t viewFlags = pcFlags | (view.orthographic ? 8u : 0u);
 #ifndef TUFF_NO_OIDN
-  if (cfg.profileGroups && ctx.oidnBuffer.buffer) ctx.bindScratch(ctx.profileBuffer);
+  if (cfg.profileGroups && ctx.oidnBuffer.buffer) ctx.bindScratch(ctx.frame->profileBuffer);
 #endif
   VkPipeline pipeline = cfg.profileGroups ? ctx.profilePipeline : (clampedSsaa==1 ? ctx.singlePipeline : ctx.pipeline);
   // DDA reads the nearest entity sample as the end of each ray. Path tracing
@@ -2302,7 +2375,22 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
   outStats.ddaMs = outStats.graphicsMs = outStats.readbackMs = 0;
   outStats.entityTriangles = 0;
   outStats.reusedEntities = reuseEntities;
+  // Start each stage at its conservative budget. Only combine adjacent work
+  // after a completed submission gives us a timing for this frame and GPU.
+  // Recovery and fixed-budget probes keep the original fence boundaries.
+  double lastSubmitMs = 0;
+  auto nextScale = [&](uint32_t scale, uint32_t limit) {
+    if (cfg.smallerSubmissions || cfg.benchmarkPathBudget || cfg.countPathRays ||
+        !(lastSubmitMs > 0)) return 1u;
+    if (lastSubmitMs < 6.) return std::min(limit, scale * 2);
+    if (lastSubmitMs > 16.) return std::max(1u, scale / 2);
+    return scale;
+  };
   auto beginWork = [&]() {
+    if (cfg.cancel && cfg.cancel->load(std::memory_order_relaxed)) {
+      outError.clear();
+      return false;
+    }
     if (!ctx.beginCmd(outError)) return false;
     vkCmdResetQueryPool(ctx.cmd, ctx.queryPool, 0, ctx.profileStages ? 3 : 2);
     vkCmdWriteTimestamp(ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx.queryPool, 0);
@@ -2317,6 +2405,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
           " pass=" + std::to_string(cfg.historySamples+1) + " " + outError;
       return false;
     }
+    lastSubmitMs = 0;
     uint64_t ts[3]{};
     if (vkGetQueryPoolResults(ctx.device,ctx.queryPool,0,end+1,sizeof(ts),ts,sizeof(uint64_t),
                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
@@ -2326,6 +2415,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
         (graphics ? outStats.graphicsMs : outStats.ddaMs) += double((ts[1]-ts[0]) & ctx.timestampMask)*scale;
         if (readback) outStats.readbackMs += double((ts[2]-ts[1]) & ctx.timestampMask)*scale;
       }
+      lastSubmitMs = ms;
       gpuMs += ms;
       outStats.peakSubmitMs = std::max(outStats.peakSubmitMs,ms);
     } else if (ctx.profileStages) {
@@ -2335,10 +2425,9 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     return true;
   };
 
-  for (uint32_t yOff = 0u; yOff < cfg.height; yOff += kMaxBandRows) {
-    const uint32_t bandRows = std::min<uint32_t>(kMaxBandRows, cfg.height - yOff);
-    const uint32_t bandGroupsY = (bandRows + 7u) / 8u;
-    const VkDeviceSize bandBytes = VkDeviceSize(cfg.width) * VkDeviceSize(bandRows) * 4ull;
+  {
+    const uint32_t groupsY = (cfg.height + 7u) / 8u;
+    const VkDeviceSize frameBytes = pixelCount * 4;
     auto pc = ctx.grid;
     // Presentation does not participate in the history key. Preserve bit 32
     // even on skipped frames: the first pass still writes the guide depth.
@@ -2346,9 +2435,9 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     pc.width = cfg.width;
     pc.height = cfg.height;
     pc.ssaa = clampedSsaa;
-    pc.pad0 = yOff;
-    // DispatchBase preserves the global pixel and history indices. Submit
-    // and wait between stripes so a driver cannot merge them into one job.
+    pc.pad0 = 0;
+    // DispatchBase preserves global pixel and history indices. Path tracing
+    // retains its own sample budget because per-ray cost varies widely.
     const uint32_t sampleBudget = cfg.rayTracing && cfg.benchmarkPathBudget && !cfg.smallerSubmissions
         ? std::min(196608u,cfg.benchmarkPathBudget) : (cfg.rayTracing ? (cfg.smallerSubmissions ? 16u : 64u) : (cfg.smallerSubmissions ? 64u : 512u))*1024u;
 #ifndef TUFF_NO_OIDN
@@ -2359,16 +2448,17 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     auto rasterize = [&]() -> bool {
       if (!beginWork()) return false;
       if (postpass) {
-        cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+        cmdBufferBarrier(ctx.cmd, ctx.frame->outPixelBuffer.buffer,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
-        cmdBufferBarrier(ctx.cmd, ctx.entityDepthBuffer.buffer,
+        cmdBufferBarrier(ctx.cmd, ctx.frame->entityDepthBuffer.buffer,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
       }
       // Continue the same multisample attachments between bounded draws.
       // No intermediate resolve: every sample retains its color and depth.
       uint32_t first = firstBatch;
+      uint32_t drawScale = 1;
       do {
         const bool seed = first==firstBatch;
         const bool load = !seed || reuseEntities;
@@ -2379,8 +2469,8 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
             const auto& batch = entityScene->batches[last];
             const auto& mesh = entityScene->templates[batch.templateId];
             const uint64_t cost = uint64_t(mesh.indexCount/3)*batch.instanceCount;
-            if (last>first && (triangles+cost > ctx.triangleBudget ||
-                               instances+batch.instanceCount > ctx.instanceBudget ||
+            if (last>first && (triangles+cost > ctx.triangleBudget * drawScale ||
+                               instances+batch.instanceCount > ctx.instanceBudget * drawScale ||
                                last-first >= ctx.maxDraws)) break;
             triangles += cost;
             instances += batch.instanceCount;
@@ -2395,49 +2485,49 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
                                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
         constexpr auto colorLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         constexpr auto depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        cmdImageBarrier(ctx.cmd,ctx.entityColorMsaa.image,load ? colorLayout : VK_IMAGE_LAYOUT_UNDEFINED,
+        cmdImageBarrier(ctx.cmd,ctx.frame->entityColorMsaa.image,load ? colorLayout : VK_IMAGE_LAYOUT_UNDEFINED,
                         colorLayout,colorStage,load ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0,
                         colorStage,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
                         1,1,VK_IMAGE_ASPECT_COLOR_BIT);
-        cmdImageBarrier(ctx.cmd,ctx.entityDepthMsaa.image,load ? depthLayout : VK_IMAGE_LAYOUT_UNDEFINED,
+        cmdImageBarrier(ctx.cmd,ctx.frame->entityDepthMsaa.image,load ? depthLayout : VK_IMAGE_LAYOUT_UNDEFINED,
                         depthLayout,depthStage,load ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
                         depthStage,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,1,1,VK_IMAGE_ASPECT_DEPTH_BIT);
         if (resolve && postpass)
-          cmdImageBarrier(ctx.cmd,ctx.entityResolveImg.image,VK_IMAGE_LAYOUT_UNDEFINED,colorLayout,
+          cmdImageBarrier(ctx.cmd,ctx.frame->entityResolveImg.image,VK_IMAGE_LAYOUT_UNDEFINED,colorLayout,
                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,0,colorStage,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                           1,1,VK_IMAGE_ASPECT_COLOR_BIT);
         VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        colorAtt.imageView = ctx.entityColorMsaa.view;
+        colorAtt.imageView = ctx.frame->entityColorMsaa.view;
         colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colorAtt.resolveMode = resolve && postpass ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE;
-        colorAtt.resolveImageView = resolve && postpass ? ctx.entityResolveImg.view : VK_NULL_HANDLE;
+        colorAtt.resolveImageView = resolve && postpass ? ctx.frame->entityResolveImg.view : VK_NULL_HANDLE;
         colorAtt.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colorAtt.loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         colorAtt.storeOp = (prepass || !resolve || preview) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
         VkRenderingAttachmentInfo depthAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        depthAtt.imageView = ctx.entityDepthMsaa.view;
+        depthAtt.imageView = ctx.frame->entityDepthMsaa.view;
         depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depthAtt.loadOp = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         depthAtt.storeOp = (prepass || !resolve || preview) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        ri.renderArea = {{0, 0}, {cfg.width, bandRows}};
+        ri.renderArea = {{0, 0}, {cfg.width, cfg.height}};
         ri.layerCount = 1;
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &colorAtt;
         ri.pDepthAttachment = &depthAtt;
         vkCmdBeginRendering(ctx.cmd, &ri);
 
-        const VkViewport vp{0.0f, 0.0f, static_cast<float>(cfg.width), static_cast<float>(bandRows), 0.0f, 1.0f};
-        const VkRect2D sc{{0, 0}, {cfg.width, bandRows}};
+        const VkViewport vp{0.0f, 0.0f, static_cast<float>(cfg.width), static_cast<float>(cfg.height), 0.0f, 1.0f};
+        const VkRect2D sc{{0, 0}, {cfg.width, cfg.height}};
         vkCmdSetViewport(ctx.cmd, 0, 1, &vp);
         vkCmdSetScissor(ctx.cmd, 0, 1, &sc);
 
         if (seed && postpass) {
           // 1) Seed 4x MSAA color + Reverse-Z opaque depth from voxel DDA pass
-          const EntitySeedPC seedPc{cfg.width, bandRows};
+          const EntitySeedPC seedPc{cfg.width, cfg.height};
           vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entitySeedPipeline);
           vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entitySeedPipelineLayout, 0, 1, &ctx.entitySeedSet, 0, nullptr);
           vkCmdPushConstants(ctx.cmd, ctx.entitySeedPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(seedPc), &seedPc);
@@ -2445,18 +2535,14 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
         }
         if (!reuseEntities) {
           // 2) Hardware-instanced draw of this range of entity templates
-          const float bandScaleY = static_cast<float>(cfg.height) / static_cast<float>(bandRows);
-          const float bandBiasY =
-              static_cast<float>(static_cast<int64_t>(cfg.height) - 2ll * static_cast<int64_t>(yOff) - static_cast<int64_t>(bandRows)) /
-              static_cast<float>(bandRows);
           const EntityDrawPC drawPc{
               {static_cast<float>(entityScene->originX - view.camera.x),
                static_cast<float>(entityScene->originY - view.camera.y),
                static_cast<float>(entityScene->originZ - view.camera.z)},
               cfg.width,
-              bandScaleY,
-              bandBiasY,
-              bandRows,
+              1.0f,
+              0.0f,
+              cfg.height,
               viewFlags,
           };
           vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx.entityDrawPipeline);
@@ -2483,16 +2569,17 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
         if (resolve) {
           if (prepass) {
             constexpr auto read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            cmdImageBarrier(ctx.cmd,ctx.entityColorMsaa.image,colorLayout,read,colorStage,
+            cmdImageBarrier(ctx.cmd,ctx.frame->entityColorMsaa.image,colorLayout,read,colorStage,
                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,1,1,VK_IMAGE_ASPECT_COLOR_BIT);
-            cmdImageBarrier(ctx.cmd,ctx.entityDepthMsaa.image,depthLayout,read,depthStage,
+            cmdImageBarrier(ctx.cmd,ctx.frame->entityDepthMsaa.image,depthLayout,read,depthStage,
                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,1,1,VK_IMAGE_ASPECT_DEPTH_BIT);
           }
           break;
         }
         if (!finishWork("Entity draw",true) || !beginWork()) return false;
+        drawScale = nextScale(drawScale, 16);
         first = last;
       } while (first<lastBatch);
 
@@ -2503,25 +2590,28 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     }
     const uint32_t stripeGroups = std::max(1u, sampleBudget / (groupsX*64u*clampedSsaa*clampedSsaa));
     const uint32_t rowsPerBatch=stripeGroups*8;
-    for (uint32_t row=0; row<bandRows; row+=rowsPerBatch) {
+    uint32_t computeScale = 1;
+    for (uint32_t row = 0; row < cfg.height;) {
       if (!beginWork()) return false;
       if (history && row==0) {
-        cmdBufferBarrier(ctx.cmd, cfg.rayTracing ? ctx.pathBuffers[0].buffer : ctx.outPixelBuffer.buffer,
+        cmdBufferBarrier(ctx.cmd, cfg.rayTracing ? ctx.pathBuffers[0].buffer : ctx.frame->outPixelBuffer.buffer,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
       }
       vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vkCmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.pipelineLayout,0,1,&ctx.descSet,0,nullptr);
-      const uint32_t rows = std::min(rowsPerBatch,bandRows-row);
+      const uint32_t rows = std::min(rowsPerBatch * computeScale, cfg.height-row);
       vkCmdPushConstants(ctx.cmd,ctx.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
       // Each workgroup contains every sample for its 8/ssaa square of pixels.
       const uint32_t span = 8u/clampedSsaa;
       vkCmdDispatchBase(ctx.cmd,0,row/span,0,(cfg.width+span-1)/span,(rows+span-1)/span,1u);
       ++outStats.computeSubmits;
-      if (cfg.profileGroups && row+rows == bandRows)
-        cmdBufferBarrier(ctx.cmd,ctx.profileBuffer.buffer,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      if (cfg.profileGroups && row+rows == cfg.height)
+        cmdBufferBarrier(ctx.cmd,ctx.frame->profileBuffer.buffer,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                          VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
-      if ((row+rows<bandRows || postpass || denoise || cfg.accumulateOnly) && !finishWork("DDA",false)) return false;
+      row += rows;
+      if ((row < cfg.height || postpass || denoise || cfg.accumulateOnly) && !finishWork("DDA",false)) return false;
+      if (!cfg.rayTracing && row < cfg.height) computeScale = nextScale(computeScale, 8);
     }
     if (cfg.accumulateOnly) {
       ctx.historyValid = true;
@@ -2531,33 +2621,36 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     }
 #ifndef TUFF_NO_OIDN
     if (denoise) {
-      const VkDeviceSize bytes = bandBytes * 6;
+      const VkDeviceSize bytes = frameBytes * 6;
       auto& buf = ctx.oidnBuffer;
-      if (!buf.buffer) {
-        if (!ctx.createBuffer(VkDeviceSize(ctx.pathCapacity)*24,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      if (buf.size < bytes) {
+        AllocatedBuffer replacement{};
+        if (!ctx.createBuffer(bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VMA_MEMORY_USAGE_AUTO_PREFER_HOST,VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
-            VMA_ALLOCATION_CREATE_MAPPED_BIT,buf,outError)) return false;
+            VMA_ALLOCATION_CREATE_MAPPED_BIT,replacement,outError)) return false;
+        if (buf.buffer) vmaDestroyBuffer(ctx.allocator,buf.buffer,buf.allocation);
+        buf = replacement;
       }
       ctx.bindScratch(buf);
       if (!beginWork()) return false;
       cmdBufferBarrier(ctx.cmd,ctx.pathBuffers[0].buffer,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT);
-      cmdBufferBarrier(ctx.cmd,ctx.outPixelBuffer.buffer,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      cmdBufferBarrier(ctx.cmd,ctx.frame->outPixelBuffer.buffer,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT);
       vkCmdBindPipeline(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.denoisePipeline);
       vkCmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.pipelineLayout,0,1,&ctx.descSet,0,nullptr);
-      pc.height = bandRows;
+      pc.height = cfg.height;
       pc.maxSteps = 0; // pack HDR and, on the first filtered frame, guides
       if (reuseGuides) pc.flags |= 32768u;
       vkCmdPushConstants(ctx.cmd,ctx.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
-      vkCmdDispatch(ctx.cmd,groupsX,bandGroupsY,1);
+      vkCmdDispatch(ctx.cmd,groupsX,groupsY,1);
       ++outStats.computeSubmits;
       cmdBufferBarrier(ctx.cmd,buf.buffer,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                        VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
       if (!finishWork("OIDN inputs",false)) return false;
       vmaInvalidateAllocation(ctx.allocator,buf.allocation,0,reuseGuides ? bytes/3 : bytes);
       const auto start = std::chrono::steady_clock::now();
-      if (!ctx.neural.apply(cfg.width,bandRows,buf.info.pMappedData,reuseGuides,outError)) return false;
+      if (!ctx.neural.apply(cfg.width,cfg.height,buf.info.pMappedData,reuseGuides,outError)) return false;
       outStats.oidnMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
       outStats.oidnBackend = ctx.neural.backend();
       vmaFlushAllocation(ctx.allocator,buf.allocation,0,bytes/3);
@@ -2568,7 +2661,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
       vkCmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.pipelineLayout,0,1,&ctx.descSet,0,nullptr);
       pc.maxSteps = std::max(1u,uint32_t(std::clamp(cfg.denoiseStrength,0.f,1.f)*1000.f+.5f));
       vkCmdPushConstants(ctx.cmd,ctx.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
-      vkCmdDispatch(ctx.cmd,groupsX,bandGroupsY,1);
+      vkCmdDispatch(ctx.cmd,groupsX,groupsY,1);
       ++outStats.computeSubmits;
       if (drawDetails && !finishWork("Denoise",false)) return false;
     }
@@ -2576,7 +2669,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     if (postpass) {
       if (!rasterize()) return false;
       if (ctx.profileStages) vkCmdWriteTimestamp(ctx.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx.queryPool,1);
-      cmdImageBarrier(ctx.cmd, ctx.entityResolveImg.image,
+      cmdImageBarrier(ctx.cmd, ctx.frame->entityResolveImg.image,
                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
@@ -2584,18 +2677,18 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
       VkBufferImageCopy imgToBuf{};
       imgToBuf.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       imgToBuf.imageSubresource.layerCount = 1;
-      imgToBuf.imageExtent = {cfg.width, bandRows, 1};
-      vkCmdCopyImageToBuffer(ctx.cmd, ctx.entityResolveImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             ctx.readbackBuffer.buffer, 1, &imgToBuf);
+      imgToBuf.imageExtent = {cfg.width, cfg.height, 1};
+      vkCmdCopyImageToBuffer(ctx.cmd, ctx.frame->entityResolveImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             ctx.frame->readbackBuffer.buffer, 1, &imgToBuf);
     } else {
       if (ctx.profileStages) vkCmdWriteTimestamp(ctx.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx.queryPool,1);
-      cmdBufferBarrier(ctx.cmd, ctx.outPixelBuffer.buffer,
+      cmdBufferBarrier(ctx.cmd, ctx.frame->outPixelBuffer.buffer,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-      const VkBufferCopy copyRegion{0, 0, bandBytes};
-      vkCmdCopyBuffer(ctx.cmd, ctx.outPixelBuffer.buffer, ctx.readbackBuffer.buffer, 1, &copyRegion);
+      const VkBufferCopy copyRegion{0, 0, frameBytes};
+      vkCmdCopyBuffer(ctx.cmd, ctx.frame->outPixelBuffer.buffer, ctx.frame->readbackBuffer.buffer, 1, &copyRegion);
     }
-    cmdBufferBarrier(ctx.cmd, ctx.readbackBuffer.buffer,
+    cmdBufferBarrier(ctx.cmd, ctx.frame->readbackBuffer.buffer,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
 
@@ -2603,20 +2696,20 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
       return false;
 
     if (cfg.profileGroups) {
-      vmaInvalidateAllocation(ctx.allocator,ctx.profileBuffer.allocation,0,profileCount*sizeof(DdaGroup));
-      const auto* src = static_cast<const DdaGroup*>(ctx.profileBuffer.info.pMappedData);
+      vmaInvalidateAllocation(ctx.allocator,ctx.frame->profileBuffer.allocation,0,profileCount*sizeof(DdaGroup));
+      const auto* src = static_cast<const DdaGroup*>(ctx.frame->profileBuffer.info.pMappedData);
       cfg.profileGroups->assign(src,src+profileCount);
     }
-    vmaInvalidateAllocation(ctx.allocator, ctx.readbackBuffer.allocation, 0, bandBytes);
+    vmaInvalidateAllocation(ctx.allocator, ctx.frame->readbackBuffer.allocation, 0, frameBytes);
     if (pixels) {
       ctx.historyValid = preview;
       ctx.entityCacheValid = preview && drawDetails;
       ctx.guidesValid = preview && denoise;
-      *pixels = static_cast<const uint8_t*>(ctx.readbackBuffer.info.pMappedData);
+      *pixels = static_cast<const uint8_t*>(ctx.frame->readbackBuffer.info.pMappedData);
       // MSAA averages premultiplied colors. WIC and ImGui take straight RGBA.
       if (postpass && transparent) {
         auto& dst = ctx.straightRgba;
-        dst.assign(*pixels, *pixels + bandBytes);
+        dst.assign(*pixels, *pixels + frameBytes);
         for (size_t i = 0; i < dst.size(); i += 4) {
           const unsigned a = dst[i + 3];
           if (!a || a == 255) continue;
@@ -2629,12 +2722,12 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
       return true;
     }
     const auto saveStart = std::chrono::steady_clock::now();
-    const bool bandOk = imgWriter.writeBandRgba(
-        static_cast<const uint8_t*>(ctx.readbackBuffer.info.pMappedData), bandRows);
+    const bool writeOk = imgWriter.writeBandRgba(
+        static_cast<const uint8_t*>(ctx.frame->readbackBuffer.info.pMappedData), cfg.height);
     const auto saveEnd = std::chrono::steady_clock::now();
     saveMs += std::chrono::duration<double, std::milli>(saveEnd - saveStart).count();
-    if (!bandOk) {
-      outError = "Failed to write snapshot PNG band: " + view.outputPath.string();
+    if (!writeOk) {
+      outError = "Failed to write snapshot PNG: " + view.outputPath.string();
       return false;
     }
   }

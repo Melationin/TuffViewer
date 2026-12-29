@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,9 @@ public:
   std::string_view blockNameOf(uint16_t stateId) const;
   std::string_view stateDescriptionOf(uint16_t stateId) const;
   const BlockRenderInfo& blockInfoOf(uint16_t stateId) const;
+  void bakePlainPotSides();
+  bool potSidesBaked(uint16_t sid) const { return potSides_.contains(sid); }
+  bool detailBaked(uint16_t sid) const { return bakedDetails_.contains(sid); }
   uint8_t lodQuarterWeightOf(uint16_t stateId) const;
   uint16_t customArenaCostOf(uint16_t stateId) const;
   void resetForNewWorld();
@@ -75,6 +79,8 @@ private:
     const json::Value* elements = nullptr; // points into cached modelJsonCache_
   };
 
+  std::unordered_set<uint16_t> bakedDetails_, potSides_;
+  bool bakeStaticDetail(const std::string& name, std::string_view state, std::vector<BakedQuadGpu>& baked);
   void preInternSyntheticPalette();
   uint16_t internSyntheticFastBlock(RenderBlockId id);
 

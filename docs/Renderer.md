@@ -16,8 +16,8 @@
 - **内存上限控制**：默认 **`4096 MB`（4 GB）** 内存预算（`--max-ram <MB>` / `RenderOptions::memoryLimitMB`，背压限流 + 实时预算保护）
 - **原版资源**：直接读取 Minecraft 客户端 `.jar` 贴图、Mipmap 与精确 3D `BakedQuad` 模型（红石元件/斜插火把/原版玻璃同色剔除）
 - **双后端 DDA 渲染**：
-  - `--backend gpu`（默认）：无窗口 Vulkan 1.3 Compute DDA（单着色器 `raymarch_snapshot.comp`，1080 行条带流式输出，支持 4K/8K/16K/32K/64K）
-  - `--backend cpu`：纯 CPU 多线程 DDA（`0 MB` 显存、不初始化 Vulkan）
+  - `--backend gpu`（默认）：无窗口 Vulkan 1.3 Compute DDA（单着色器 `raymarch_snapshot.comp`，整帧输出，尺寸受可用显存及设备存储缓冲区上限约束）
+  - `--backend cpu`：纯 CPU 多线程 DDA（不初始化 Vulkan）。整帧 RGBA 输出至少需要宽 × 高 × 4 字节的内存，另需为场景预留空间
 
 ## 命令行示例
 

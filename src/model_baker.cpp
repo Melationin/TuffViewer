@@ -1,4 +1,6 @@
 #include "model_baker.hpp"
+#include "entity_mesher.hpp"
+#include "texture_decode_scope.hpp"
 
 #include <algorithm>
 #include <array>
@@ -457,6 +459,8 @@ RaymarchBoxGpu buildRaymarchBoxGpu(
 
 bool ModelBaker::init(const std::filesystem::path& clientJarPath,
                       const std::filesystem::path& fallbackAssetDir) {
+  // Thumbnail workers can initialize a reusable baker before loadScene.
+  TextureDecodeScope textures;
   std::lock_guard<std::mutex> lock(mutex_);
   fallbackAssetDir_ = fallbackAssetDir;
   hasJar_ = jar_.open(clientJarPath);
@@ -474,6 +478,8 @@ bool ModelBaker::init(const std::filesystem::path& clientJarPath,
   missingJsonCache_.clear();
 
   stateCache_.clear();
+  bakedDetails_.clear();
+  potSides_.clear();
   blockInfos_.clear();
   lodQuarterWeights_.clear();
   bakedQuads_.clear();
@@ -504,6 +510,8 @@ void ModelBaker::registerFluidTextures() {
 void ModelBaker::resetForNewWorld() {
   std::lock_guard<std::mutex> lock(mutex_);
   stateCache_.clear();
+  bakedDetails_.clear();
+  potSides_.clear();
   blockInfos_.clear();
   lodQuarterWeights_.clear();
   bakedQuads_.clear();
@@ -1786,6 +1794,102 @@ void ModelBaker::bakeModelVariant(
   outAllSimpleOpaqueCube = (!simpleCubeFailed && seenSimpleFaceMask == 0x3Fu);
 }
 
+// Pottery sherds are position data. Only call after reading the block entities,
+// when we know that all pots can share four plain sides. The rim and its caps
+// remain a single overhanging raster template.
+void ModelBaker::bakePlainPotSides() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<BakedQuadGpu> sides;
+  for (size_t sid = 0; sid < stateNames_.size(); ++sid) {
+    if (stateNames_[sid] != "minecraft:decorated_pot") continue;
+    auto& info = blockInfos_[sid];
+    const uint32_t layer = info.meta & 15u;
+    if (layer != RL_Air && layer != RL_Water) continue;
+    if (sides.empty() && !bakeStaticDetail("decorated_pot",{},sides)) return;
+    if (sides.size()!=4 || bakedQuads_.size()+4 > (1u<<20)) return;
+    const bool wet = (info.meta & kBlockFlagWaterlogged) != 0;
+    info.meta = packBlockMeta(RL_CustomModel, false, false, TM_None, 0, false, wet);
+    info.bakedQuadOffset = uint32_t(bakedQuads_.size());
+    info.bakedQuadCount = 4;
+    const uint32_t tile = sides.front().texLayer;
+    for (auto& pair : info.faceTex) pair = tile | (tile<<16);
+    bakedQuads_.insert(bakedQuads_.end(),sides.begin(),sides.end());
+    potSides_.insert(uint16_t(sid));
+  }
+}
+
+// Reuse the raster model, but isolate each face in a block texture layer. This
+// keeps unrelated parts of the skin out of its mip chain and avoids increasing
+// every block layer to the size of a full entity skin.
+bool ModelBaker::bakeStaticDetail(const std::string& name, std::string_view state,
+                                  std::vector<BakedQuadGpu>& baked) {
+  std::vector<BakedQuadGpu> faces;
+  std::string skin;
+  if (!buildStaticDetailMesh(name, state, skin, faces)) return false;
+  const auto& sheet = loadEntitySheetCached(skin);
+  if (sheet.rgba.empty()) return false;
+
+  size_t count = 0;
+  for (auto& q : faces) {
+    const auto x0 = int(std::lround(std::min(q.uv[0][0], q.uv[2][0]) * sheet.width));
+    const auto y0 = int(std::lround(std::min(q.uv[0][1], q.uv[2][1]) * sheet.height));
+    const auto w = int(std::lround(std::abs(q.uv[0][0]-q.uv[2][0]) * sheet.width));
+    const auto h = int(std::lround(std::abs(q.uv[0][1]-q.uv[2][1]) * sheet.height));
+    if (x0 < 0 || y0 < 0 || w < 1 || h < 1 || x0+w > int(sheet.width) || y0+h > int(sheet.height))
+      return false;
+    const std::string key = "__face:" + skin + ":" + std::to_string(x0) + "," +
+                            std::to_string(y0) + "," + std::to_string(w) + "," + std::to_string(h);
+    if (!texLayerMap_.contains(key)) {
+      LoadedTexture tile;
+      uint32_t size = 16;
+      while (size < uint32_t(std::max(w,h))) size *= 2;
+      tile.width = tile.height = size;
+      tile.fromJar = sheet.fromJar;
+      tile.fromDir = sheet.fromDir;
+      tile.rgba16.resize(size_t(size)*size*4);
+      bool visible = false;
+      for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+          const auto px = x0 + std::min(int(x), w-1);
+          const auto py = y0 + std::min(int(y), h-1);
+          auto src = sheet.rgba.data() + (size_t(py)*sheet.width+px)*4;
+          visible |= src[3] != 0;
+          std::copy_n(src, 4, tile.rgba16.data() + (size_t(y)*size+x)*4);
+        }
+      }
+      if (!visible) continue; // e.g. an entirely empty second skin layer
+      tile.alphaKind = classifyTextureAlpha(tile.rgba16);
+      texCache_.emplace(key, std::move(tile));
+      texLayerMap_.emplace(key, static_cast<uint16_t>(texLayerNames_.size()));
+      texLayerNames_.push_back(key);
+    }
+    const auto& tile = texCache_.at(key);
+    for (auto& pos : q.pos) {
+      for (float& coord : pos) {
+        if (coord < -1e-6f || coord > 1.000001f) return false;
+        coord = std::clamp(coord, 0.f, 1.f);
+      }
+    }
+    for (auto& uv : q.uv) {
+      uv[0] = (uv[0]*sheet.width-x0)/tile.width;
+      uv[1] = (uv[1]*sheet.height-y0)/tile.height;
+    }
+    Vec3 a{q.pos[0][0],q.pos[0][1],q.pos[0][2]};
+    Vec3 b{q.pos[1][0],q.pos[1][1],q.pos[1][2]};
+    Vec3 d{q.pos[3][0],q.pos[3][1],q.pos[3][2]};
+    const auto u = b-a, v = d-a;
+    const auto dir = closestCardinalDir({u.y*v.z-u.z*v.y,u.z*v.x-u.x*v.z,u.x*v.y-u.y*v.x});
+    const auto pass = tile.alphaKind == TextureAlphaKind::Opaque ? 0u :
+                      tile.alphaKind == TextureAlphaKind::Cutout ? 1u : 2u;
+    q.meta = packBakedQuadMeta(7,dir,pass,TM_None,true);
+    q.texLayer = texLayerMap_.at(key);
+    faces[count++] = q;
+  }
+  if (!count || bakedQuads_.size()+baked.size()+count > (1u << 20)) return false;
+  baked.insert(baked.end(),faces.begin(),faces.begin()+count);
+  return true;
+}
+
 uint16_t ModelBaker::internBlockState(
     std::string_view blockName,
     const std::vector<std::pair<std::string, std::string>>& props) {
@@ -1979,6 +2083,13 @@ uint16_t ModelBaker::internBlockState(
       (void)anyPart;
       simpleCube = false;
     }
+  }
+
+  // Preserve existing JSON faces, in particular the bell support.
+  if (shortName != "decorated_pot" && bakeStaticDetail(shortName, key, baked)) {
+    bakedDetails_.insert(static_cast<uint16_t>(blockInfos_.size()));
+    hasAnyFace = true;
+    simpleCube = false;
   }
 
   // Fallback if JAR is unavailable or blockstate/model lacked elements (e.g. chests, classic beds/signs)

@@ -3,6 +3,10 @@
 #include "entity_mesher.hpp"
 #include "schematic_loader.hpp"
 #include "streaming_litematic.hpp"
+#include "texture_decode_scope.hpp"
+
+#include <objbase.h>
+#include <future>
 
 #include <cstdio>
 #include <iostream>
@@ -11,6 +15,92 @@ using namespace viewer;
 
 static void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
+}
+
+// Inspect the actual SSBO layout, including the offset consumed by the vertex shader.
+static auto unpack(const tuff::vkc::EntityInstanceStream& stream, size_t index) {
+  using namespace tuff::vkc;
+  check(index < stream.size(), "Placement out of range");
+  const auto* data = static_cast<const std::byte*>(stream.data());
+  EntityPlacement p;
+  std::memcpy(&p, data + index * 16, sizeof(p));
+  check(p.style >= stream.size() && (p.style-stream.size()) % 5 == 0 &&
+        size_t(p.style) * 16 + 80 <= stream.byteSize(), "Invalid style offset");
+  EntityStyle style;
+  std::memcpy(&style, data + size_t(p.style) * 16, sizeof(style));
+  return std::pair{p, style};
+}
+
+static void testInstanceStream() {
+  using namespace tuff::vkc;
+  EntityInstanceStream stream;
+  stream.prepare(0, {});
+  check(stream.empty() && !stream.byteSize(), "Nonempty instance stream");
+  std::vector<EntityStyle> styles(2);
+  styles[0].flags = 8;
+  styles[1].columns[8] = -0.25f;
+  styles[1].uvRect[1] = 0.75f;
+  styles[1].tintRgba = 0x01020304;
+  styles[1].texLayer = 123;
+  styles[1].flags = 3;
+  styles[1].w = 1;
+  // Both unique styles and a heavily reused palette must use 16-byte placements.
+  for (size_t count : {2u, 33u}) {
+    stream.prepare(count, styles);
+    check(stream.byteSize() == 16 * count + 160, "Unexpected instance layout");
+    for (size_t i = count; i-- > 0;)
+      stream.write(i, {float(i), -12.75f, 0.125f, uint32_t(i%2)});
+    for (size_t i = 0; i < count; ++i) {
+      const auto [p, style] = unpack(stream, i);
+      check(p.x == float(i) && p.y == -12.75f && p.z == 0.125f &&
+            std::memcmp(&style, &styles[i%2], sizeof(style)) == 0, "Placement or style changed");
+    }
+  }
+  bool rejected = false;
+  try { stream.prepare(UINT32_MAX / 16, styles); }
+  catch (const std::length_error&) { rejected = true; }
+  check(rejected, "Overflowing style table accepted");
+}
+
+static void testTextureScope(const std::filesystem::path& jarPath) {
+  using namespace tuff::vkc;
+  JarArchive jar;
+  std::vector<uint8_t> png;
+  check(jar.open(jarPath) && jar.readEntry("assets/minecraft/textures/block/stone.png", png),
+        "Missing stone texture");
+  auto decode = [&] {
+    std::vector<uint8_t> pixels, scaled;
+    uint32_t w = 0, h = 0;
+    check(!decodePngNative(png.data(), 4, false, w, h, pixels), "Accepted a truncated PNG");
+    check(decodePngNative(png.data(), png.size(), false, w, h, pixels) && w && h, "Native decode");
+    check(decodePngToRgba(png.data(), png.size(), false, 8, 8, scaled) && scaled.size() == 256,
+          "Scaled decode");
+    return pixels;
+  };
+  // A new worker must release its MTA before the same thread can enter an STA.
+  std::async(std::launch::async, [&] {
+    const auto reference = decode();
+    {
+      TextureDecodeScope outer;
+      check(outer.factory(), "Missing WIC factory");
+      {
+        TextureDecodeScope inner;
+        check(inner.factory() == outer.factory(), "Nested load recreated WIC factory");
+        check(decode() == reference, "Batched decode changed pixels");
+      }
+      check(decode() == reference, "Inner scope invalidated outer decode");
+    }
+    check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) == S_OK, "Load leaked COM state");
+    struct Uninit { ~Uninit() { CoUninitialize(); } } cleanup;
+    {
+      TextureDecodeScope shell;
+      check(decode() == reference, "STA decode changed pixels");
+      auto worker = std::async(std::launch::async, decode);
+      check(worker.get() == reference, "Concurrent worker decode changed pixels");
+    }
+    check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) == S_FALSE, "Caller lost its STA");
+    CoUninitialize();
+  }).get();
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -50,10 +140,16 @@ int wmain(int argc, wchar_t** argv) try {
     orbit.orbit(0,1.e6,600);
     check(orbit.orbitDistance>0 && std::abs(orbit.pose.pitch)<Camera::pi/2, "Orbit limits");
   }
+  testInstanceStream();
   if (argc == 1) return 0;
   dda::RenderOptions opts;
   opts.schematicPath = argv[1];
   if (argc > 2) opts.clientJarPath = argv[2];
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--texture-scope") {
+    testTextureScope(opts.clientJarPath);
+    std::puts("PASS standalone, nested, STA and concurrent texture decoding");
+    return 0;
+  }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--open-thumbnail") {
     opts.clientJarPath = std::filesystem::absolute(opts.clientJarPath);
     bool hit = thumb::lookup(opts.schematicPath, opts.clientJarPath).hit;
@@ -86,18 +182,34 @@ int wmain(int argc, wchar_t** argv) try {
     if (!dda::loadScene(opts,parsed,result,error,true)) throw std::runtime_error(error);
     auto& details = parsed.details;
     uint64_t triangles=0, largest=0;
-    for (const auto& batch : details.batches) {
+    const size_t signsBegin = size_t(details.entityBatchCount) + details.blockBatchCount;
+    check(signsBegin <= details.batches.size(), "Invalid visibility ranges");
+    for (size_t n = 0; n < details.batches.size(); ++n) {
+      const auto& batch = details.batches[n];
+      if (n && n != details.entityBatchCount && n != signsBegin)
+        check(details.batches[n-1].templateId < batch.templateId, "Template order or duplicate batch");
       const auto& tpl=details.templates.at(batch.templateId);
+      if (n >= details.entityBatchCount && n < signsBegin)
+        std::cout << "Raster block " << tpl.debugName << " " << batch.instanceCount << "\n";
       auto count = uint64_t(tpl.indexCount/3)*batch.instanceCount;
       triangles += count;
       largest = std::max(largest,count);
       check(uint64_t(batch.firstInstance)+batch.instanceCount <= details.instances.size(),"Invalid instance range");
+      uint32_t lastLayer = 0;
+      for (size_t i = 0; i < batch.instanceCount; ++i) {
+        const auto [pos, style] = unpack(details.instances, batch.firstInstance + i);
+        check(bool(style.flags & 8u) == (n >= signsBegin), "Instance in wrong visibility range");
+        check(style.texLayer >= lastLayer, "Texture layer order");
+        lastLayer = style.texLayer;
+      }
       check(uint64_t(tpl.indexOffset)+tpl.indexCount <= details.indices.size(),"Invalid index range");
       for (uint32_t i=0; i<tpl.indexCount; ++i)
         check(uint64_t(tpl.vertexOffset)+details.indices[tpl.indexOffset+i] < details.vertices.size(),"Invalid vertex");
     }
-    for (const auto& inst : details.instances) {
-      for (float v : inst.model) check(std::isfinite(v),"Invalid entity transform");
+    for (size_t i = 0; i < details.instances.size(); ++i) {
+      const auto [pos, inst] = unpack(details.instances, i);
+      for (float v : {pos.x,pos.y,pos.z,inst.w}) check(std::isfinite(v),"Invalid entity placement");
+      for (float v : inst.columns) check(std::isfinite(v),"Invalid entity transform");
       check(inst.texLayer < ((inst.flags&4u) ? parsed.assets.blockTextures.layerCount : details.texAtlas.layerCount),
             "Invalid instance texture");
     }
@@ -168,12 +280,13 @@ int wmain(int argc, wchar_t** argv) try {
     auto assets = baker.finalizeAssetPack(true);
     const auto mesh = buildEntityRenderScene(meta.entities, {}, RaymarchWorldData{}, baker, assets, 0, 0, 0);
     unsigned seen = 0;
-    for (const auto& instance : mesh.instances) {
-      const auto* m = instance.model;
+    for (size_t n = 0; n < mesh.instances.size(); ++n) {
+      const auto [pos, style] = unpack(mesh.instances, n);
+      const auto* m = style.columns;
       if (std::abs(m[5] - 1) < 1e-5) continue; // The tiled backs use unit transforms.
       constexpr int nx[] = {0,-1,0,1}, nz[] = {1,0,-1,0};
-      const int i = (int(m[12]) - 2) / 4;
-      check(i >= 0 && i < 4 && m[12] == 2 + 4*i && m[13] == 2.5 && m[14] == 3.03125,
+      const int i = (int(pos.x) - 2) / 4;
+      check(i >= 0 && i < 4 && pos.x == 2 + 4*i && pos.y == 2.5 && pos.z == 3.03125,
             "Painting center");
       check(std::abs(m[8]-nx[i]) < 1e-5 && std::abs(m[10]-nz[i]) < 1e-5 &&
             std::abs(m[0]-4*nz[i]) < 1e-5 && std::abs(m[2]+4*nx[i]) < 1e-5 && std::abs(m[5] - 3) < 1e-5,
@@ -185,6 +298,46 @@ int wmain(int argc, wchar_t** argv) try {
     return 0;
   }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--block-entities") {
+    using namespace tuff::vkc;
+    ModelBaker baker;
+    check(baker.init(opts.clientJarPath, {}), "Cannot open test assets");
+    const auto bell = baker.internBlockState("bell", {{"attachment","floor"},{"facing","south"},{"powered","false"}});
+    const auto wet = baker.internBlockState("conduit", {{"waterlogged","true"}});
+    check(baker.detailBaked(bell) && baker.blockInfoOf(bell).bakedQuadCount > 12, "Bell body or support missing");
+    check(baker.detailBaked(wet) && (baker.blockInfoOf(wet).meta & kBlockFlagWaterlogged) &&
+          baker.blockInfoOf(wet).bakedQuadCount == 6, "Waterlogged conduit missing");
+    for (int r=0; r<16; ++r) {
+      for (const auto* id : {"skeleton_skull","wither_skeleton_skull","creeper_head","player_head","zombie_head"}) {
+        const auto sid = baker.internBlockState(id, {{"rotation",std::to_string(r)}});
+        check(baker.detailBaked(sid) && baker.blockInfoOf(sid).bakedQuadCount >= 6, "Missing rotated DDA head");
+      }
+    }
+    for (auto facing : {"east","west","south","north"}) {
+      const auto sid = baker.internBlockState("skeleton_wall_skull", {{"facing",facing}});
+      check(baker.detailBaked(sid), "Wall skull not baked");
+    }
+    check(!hasAnyInstancedBlock(baker), "Duplicate raster geometry for baked models");
+    for (auto id : {"oak_sign","oak_hanging_sign","red_banner","dragon_head","decorated_pot","end_gateway","end_portal"})
+      check(!baker.detailBaked(baker.internBlockState(id)), "Unexpected DDA model");
+    const auto pot = baker.internBlockState("decorated_pot", {{"waterlogged","true"}});
+    baker.bakePlainPotSides();
+    check(baker.potSidesBaked(pot) && baker.blockInfoOf(pot).bakedQuadCount==4 &&
+          (baker.blockInfoOf(pot).meta & kBlockFlagWaterlogged), "Missing plain pot sides or water");
+    const auto pack = baker.finalizeAssetPack();
+    for (uint32_t sid=0; sid<pack.blockInfos.size(); ++sid) {
+      if (!baker.detailBaked(sid) && !baker.potSidesBaked(sid)) continue;
+      const auto& info = pack.blockInfos[sid];
+      for (uint32_t j=0; j<info.bakedQuadCount; ++j) {
+        const auto& q = pack.bakedQuads.at(info.bakedQuadOffset+j);
+        check(q.texLayer < pack.blockTextures.layerCount, "Invalid detail texture");
+        for (const auto& point : q.pos)
+          for (float coord : point) check(coord>=0 && coord<=1, "Detail escaped voxel");
+        for (const auto& uv : q.uv)
+          for (float coord : uv) check(coord>=0 && coord<=1, "Detail escaped tile");
+      }
+    }
+    baker.resetForNewWorld();
+    check(!baker.detailBaked(bell), "Stale baked model after reset");
     const auto dir = opts.schematicPath.parent_path();
     cam.pose = {4., 4.5, 11.5, -Camera::pi / 2, -.245f};
     using Image = std::vector<uint8_t>;
@@ -229,6 +382,9 @@ int wmain(int argc, wchar_t** argv) try {
     for (int x = 0; x < 7; ++x) check(changed(empty, plain, x) > 100, "missing block model");
     check(changed(plain, decorated, 1) > 100, "missing banner pattern");
     check(changed(plain, decorated, 2) > 100, "missing pot sherd");
+    const auto signA = render("sign_AAAA"), signB = render("sign_BBBB");
+    check(changed(signA, signB, 2) == 0 && changed(signA, signB, 5) > 0,
+          "Signs sharing a block state must retain their own text");
     std::puts("PASS chest UV, minecart block and offset, fixed models, patterns and visibility");
     return 0;
   }
@@ -290,6 +446,29 @@ int wmain(int argc, wchar_t** argv) try {
   Quality quality;
   quality.adaptiveDdaBatch=quality.adaptivePathBatch=false; // fixed samples per draw for reference tests
   check(quality.samples == 64 && !quality.animateFluids, "Unexpected viewer defaults");
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--submissions") {
+    using namespace tuff::vkc;
+    auto frame = scene.cfg;
+    quality.apply(frame);
+    frame.width = 1919; frame.height = 1079; frame.ssaa = 2;
+    const auto view = cam.view(scene.bounds);
+    const uint8_t* pixels = nullptr;
+    std::string error;
+    HeadlessSnapshotStats small, normal;
+    frame.smallerSubmissions = true;
+    if (!scene.gpu.draw(frame,view,small,error,&pixels)) renderFailure(error);
+    std::vector<uint8_t> expected(pixels, pixels + size_t(frame.width) * frame.height * 4);
+    frame.smallerSubmissions = false;
+    if (!scene.gpu.draw(frame,view,normal,error,&pixels)) renderFailure(error);
+    check(normal.entityTriangles == small.entityTriangles &&
+          normal.entitySubmits <= small.entitySubmits && normal.computeSubmits < small.computeSubmits,
+          "Submission batching changed geometry or increased work");
+    check(std::equal(expected.begin(),expected.end(),pixels), "Submission boundaries changed coverage");
+    std::printf("PASS GPU submissions (geometry %u -> %u, DDA %u -> %u), %llu triangles\n",
+                small.entitySubmits, normal.entitySubmits, small.computeSubmits,
+                normal.computeSubmits, normal.entityTriangles);
+    return 0;
+  }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--framing") {
     quality.background = Quality::Transparent;
     for (auto [w,h] : {std::pair{640,360}, {360,640}, {512,512}}) {
@@ -532,10 +711,12 @@ int wmain(int argc, wchar_t** argv) try {
   if (argc > 3 && std::wstring_view(argv[3]) == L"--edition") {
     check(quality.denoise == Quality::hasOidn, "Unexpected filter default");
     check(scene.draw(cam,480,270,false,quality,false), "DDA preview");
+    check(!scene.gpu.lightGridReady(), "Eager PT grid");
     quality.rayTracing = true;
     quality.adaptivePathBatch = false;
     for (int i=0;i<4;++i) {
       check(scene.draw(cam,480,270,false,quality,i>0), "PT preview");
+      check(scene.gpu.lightGridReady(), "PT draw did not prepare the light grid");
       check(scene.passCount==i+1 && scene.cfg.rayTracing, "PT accumulation");
       check(!scene.stats.oidnBackend.empty()==Quality::hasOidn, "Unexpected OIDN state");
     }
@@ -543,6 +724,8 @@ int wmain(int argc, wchar_t** argv) try {
              <<(Quality::hasOidn ? scene.stats.oidnBackend : "none")<<std::endl;
     ExportProgress progress;
     check(exportPng(scene,cam,quality,{513,273,0,4},L"edition.png",progress),"PT export");
+    check(exportPng(scene,cam,quality,{1921,1081,0,8},L"edition-large.png",progress),"Full-frame PT resize");
+    check(scene.draw(cam,480,270,false,quality,false), "PT preview after resize");
     std::cout<<"Export OK"<<std::endl;
     return 0;
   }
@@ -579,12 +762,14 @@ int wmain(int argc, wchar_t** argv) try {
     quality.background = Quality::Transparent;
     auto base = snapshot(L"standard.png",false);
     check(!scene.gpu.rayTracingReady(), "Compiled RT when disabled");
+    check(!scene.gpu.lightGridReady(), "DDA built the PT light grid");
     auto prepare = std::async(std::launch::async, [&scene] {
       std::string reason;
       if (!scene.gpu.prepareRayTracing(reason)) renderFailure(reason);
     });
     prepare.get();
     check(scene.gpu.rayTracingReady(), "RT pipeline not prepared");
+    check(scene.gpu.lightGridReady(), "Missing PT light grid");
     quality.rayTracing = true;
     quality.hardwareRT=argc>4 && std::wstring_view(argv[4])==L"hardware";
     quality.ggxVndf=quality.areaMis=true;
@@ -797,6 +982,13 @@ int wmain(int argc, wchar_t** argv) try {
     progress.cancel = true;
     check(!exportPng(scene,cam,quality,{},L"red.png",progress), "Cancel failed");
     quality = {};
+    auto oversize = scene.cfg;
+    oversize.width = oversize.height = 65536;
+    tuff::vkc::HeadlessSnapshotStats stats;
+    const uint8_t* pixels = nullptr;
+    std::string error;
+    check(!scene.gpu.draw(oversize,cam.view(scene.bounds),stats,error,&pixels) &&
+          error.find("limits") != std::string::npos, "Unsupported frame accepted");
     check(snapshot(L"restore.png",false) == initial, "Preview damaged after export");
   } else if (argc > 3 && std::wstring_view(argv[3]) == L"--details") {
     check(scene.entityCount || scene.signCount, "No details parsed");

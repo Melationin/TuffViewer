@@ -123,10 +123,16 @@ glm::vec3 evalBlockEmissiveRadianceCpu(const AssetPack& assets, uint32_t stateId
   return eCol * emission;
 }
 
-BuiltEmissiveGrid buildEmissiveLightGrid(const AssetPack& assets, const RaymarchWorldData& rmWorld) {
-  const auto t0 = std::chrono::steady_clock::now();
-  BuiltEmissiveGrid out{};
+// The texture atlas is transient. Keep only this small per-state table
+// until the first PT request, never the original AssetPack.
+struct EmissivePalette {
+  std::vector<uint8_t> isEmissive, isOccluder;
+  std::vector<glm::vec3> blockRad;
+  std::vector<float> blockArea;
+  bool anyEmissiveBlock;
+};
 
+EmissivePalette prepareEmissivePalette(const AssetPack& assets) {
   const size_t nBlocks = assets.blockInfos.size();
   std::vector<uint8_t> isEmissive(nBlocks, 0u);
   std::vector<uint8_t> isOccluder(nBlocks, 0u);
@@ -158,6 +164,16 @@ BuiltEmissiveGrid buildEmissiveLightGrid(const AssetPack& assets, const Raymarch
       anyEmissiveBlock = true;
     }
   }
+  return {std::move(isEmissive), std::move(isOccluder), std::move(blockRad),
+          std::move(blockArea), anyEmissiveBlock};
+}
+
+BuiltEmissiveGrid buildEmissiveLightGrid(const EmissivePalette& palette, const RaymarchWorldData& rmWorld) {
+  const auto t0 = std::chrono::steady_clock::now();
+  BuiltEmissiveGrid out{};
+
+  const auto& [isEmissive, isOccluder, blockRad, blockArea, anyEmissiveBlock] = palette;
+  const size_t nBlocks = isEmissive.size();
   if (!anyEmissiveBlock) {
     out.cells.resize(1, {0u, 0u});
     out.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

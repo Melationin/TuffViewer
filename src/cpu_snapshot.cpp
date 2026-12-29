@@ -1488,10 +1488,7 @@ bool runCpuRaymarchSnapshots(
   if (maxThreads) numThreads = std::min(numThreads, maxThreads);
   outStats.threadCount = numThreads;
 
-  constexpr uint32_t kMaxBandRows = 1080u;
-  constexpr uint32_t kTileSize = 16u;
-  const uint32_t bandCapRows = std::min<uint32_t>(cfg.height, kMaxBandRows);
-  std::vector<uint32_t> bandPixels(static_cast<size_t>(cfg.width) * bandCapRows);
+  std::vector<uint32_t> framePixels(size_t(cfg.width) * cfg.height);
 
   for (const SnapshotView& view : views) {
     const float clampedPitch = std::clamp(view.camera.pitch, -1.569f, 1.569f);
@@ -1557,37 +1554,22 @@ bool runCpuRaymarchSnapshots(
 
     double viewRenderMs = 0.0;
     double viewSaveMs = 0.0;
-    for (uint32_t yOff = 0u; yOff < cfg.height; yOff += kMaxBandRows) {
-      const uint32_t bandRows = std::min<uint32_t>(kMaxBandRows, cfg.height - yOff);
-      const uint32_t tilesX = (cfg.width + kTileSize - 1u) / kTileSize;
-      const uint32_t tilesY = (bandRows + kTileSize - 1u) / kTileSize;
-      const uint32_t totalTiles = tilesX * tilesY;
-      std::atomic<uint32_t> nextTile{0u};
-
+    {
+      // Workers share one full-resolution image and balance work by scanline.
+      std::atomic<uint32_t> nextRow{0};
       const auto tRen0 = std::chrono::steady_clock::now();
       std::vector<std::jthread> workers;
       workers.reserve(numThreads-1);
-      auto renderTiles = [&]() {
-        while (true) {
-          const uint32_t tileId = nextTile.fetch_add(1u, std::memory_order_relaxed);
-          if (tileId >= totalTiles) break;
-          const uint32_t ty = tileId / tilesX;
-          const uint32_t tx = tileId - ty * tilesX;
-          const uint32_t x0 = tx * kTileSize;
-          const uint32_t y0 = ty * kTileSize;
-          const uint32_t x1 = std::min(x0 + kTileSize, cfg.width);
-          const uint32_t y1 = std::min(y0 + kTileSize, bandRows);
-          for (uint32_t ly = y0; ly < y1; ++ly) {
-            const uint32_t py = yOff + ly;
-            uint32_t* rowPtr = bandPixels.data() + static_cast<size_t>(ly) * cfg.width;
-            for (uint32_t px = x0; px < x1; ++px) {
-              rowPtr[px] = ctx.shadePixel(px, py);
-            }
-          }
+      auto renderRows = [&]() {
+        for (;;) {
+          const uint32_t y = nextRow.fetch_add(1, std::memory_order_relaxed);
+          if (y >= cfg.height) break;
+          auto* row = framePixels.data() + size_t(y)*cfg.width;
+          for (uint32_t x = 0; x < cfg.width; ++x) row[x] = ctx.shadePixel(x, y);
         }
       };
-      for (uint32_t ti = 1; ti < numThreads; ++ti) workers.emplace_back(renderTiles);
-      renderTiles();
+      for (uint32_t ti = 1; ti < numThreads; ++ti) workers.emplace_back(renderRows);
+      renderRows();
       for (auto& w : workers) {
         w.join();
       }
@@ -1596,8 +1578,8 @@ bool runCpuRaymarchSnapshots(
 
       const auto tSave0 = std::chrono::steady_clock::now();
       if (rgba) {
-        std::memcpy(rgba->data()+size_t(yOff)*cfg.width*4, bandPixels.data(), size_t(bandRows)*cfg.width*4);
-      } else if (!imgWriter.writeBandRgba(reinterpret_cast<const uint8_t*>(bandPixels.data()), bandRows)) {
+        std::memcpy(rgba->data(), framePixels.data(), framePixels.size()*4);
+      } else if (!imgWriter.writeBandRgba(reinterpret_cast<const uint8_t*>(framePixels.data()), cfg.height)) {
         outError = "Streaming PNG writeRows failed: " + view.outputPath.string();
         return false;
       }

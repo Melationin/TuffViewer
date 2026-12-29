@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -109,19 +111,49 @@ struct EntityMeshTemplate {
   std::string debugName;
 };
 
-// Per-instance GPU payload for hardware instanced drawing (96 bytes, std430).
-struct alignas(16) EntityInstanceGpu {
-  float model[16];     // Column-major mat4: template local space -> world space (relative to worldOrigin)
-  float uvRect[4];     // (uOff, vOff, uScale, vScale) in entity atlas (or (0,0,1,1) for block atlas)
-  uint32_t texLayer;   // Layer index into uEntityTex (or uBlockTex if flags & 4)
-  uint32_t tintRgba;   // Packed UNORM8 RGBA tint (R in bits 0..7, ..., A in bits 24..31)
-  uint32_t flags;      // bit 0: emissive/fullbright, bit 1: doubleSided, bit 2: useBlockAtlas
-  uint32_t pad0;
+// One std430 uvec4 per placement, followed by a shared table of five
+// uvec4s per style. Keep all floats at their original precision.
+struct EntityPlacement {
+  float x, y, z;
+  uint32_t style; // palette index on CPU, absolute uvec4 offset after packing
 };
-static_assert(sizeof(EntityInstanceGpu) == 96, "EntityInstanceGpu must be 96 bytes");
-static_assert(offsetof(EntityInstanceGpu, model) == 0);
-static_assert(offsetof(EntityInstanceGpu, uvRect) == 64);
-static_assert(offsetof(EntityInstanceGpu, texLayer) == 80);
+struct EntityStyle {
+  float columns[12]; // first three columns of the model matrix
+  float uvRect[4];
+  uint32_t texLayer, tintRgba, flags;
+  float w; // fourth component of the translation column
+};
+static_assert(sizeof(EntityPlacement) == 16 && offsetof(EntityPlacement, style) == 12);
+static_assert(sizeof(EntityStyle) == 80 && offsetof(EntityStyle, uvRect) == 48 &&
+              offsetof(EntityStyle, texLayer) == 64 && offsetof(EntityStyle, w) == 76);
+
+class EntityInstanceStream {
+  std::vector<std::byte> bytes_;
+  size_t count_ = 0;
+  static constexpr size_t styleStride = sizeof(EntityStyle) / sizeof(EntityPlacement);
+
+ public:
+  size_t size() const noexcept { return count_; }
+  bool empty() const noexcept { return !count_; }
+  size_t byteSize() const noexcept { return bytes_.size(); }
+  const void* data() const noexcept { return bytes_.data(); }
+
+  void prepare(size_t count, const std::vector<EntityStyle>& styles) {
+    constexpr size_t maxWords = UINT32_MAX / sizeof(EntityPlacement);
+    if (count > maxWords || styles.size() > (maxWords - count) / styleStride)
+      throw std::length_error("Entity instance buffer exceeds 4 GiB");
+    const size_t header = count * sizeof(EntityPlacement);
+    const size_t palette = styles.size() * sizeof(EntityStyle);
+    bytes_.resize(header + palette);
+    count_ = count;
+    if (palette) std::memcpy(bytes_.data() + header, styles.data(), palette);
+  }
+
+  void write(size_t index, EntityPlacement p) {
+    p.style = uint32_t(count_ + p.style * styleStride);
+    std::memcpy(bytes_.data() + index * sizeof(p), &p, sizeof(p));
+  }
+};
 
 // Contiguous range of instances sharing one EntityMeshTemplate (1 vkCmdDrawIndexed call).
 struct EntityDrawBatch {
@@ -140,7 +172,7 @@ struct EntityTextureAtlas {
 
 // Complete GPU-ready instanced entity scene.
 struct EntityRenderScene {
-  // Double-precision world origin subtracted from EntityInstanceGpu::model translation
+  // Double-precision world origin subtracted from each placement
   // so float32 mat4 stays razor-precise even at huge coordinates.
   double originX = 0.0;
   double originY = 0.0;
@@ -149,7 +181,7 @@ struct EntityRenderScene {
   std::vector<EntityVertex> vertices;
   std::vector<uint32_t> indices;
   std::vector<EntityMeshTemplate> templates;
-  std::vector<EntityInstanceGpu> instances;
+  EntityInstanceStream instances;
   std::vector<EntityDrawBatch> batches;
   EntityTextureAtlas texAtlas;
 
@@ -166,7 +198,7 @@ struct EntityRenderScene {
   void clearCpuData() {
     std::vector<EntityVertex>().swap(vertices);
     std::vector<uint32_t>().swap(indices);
-    std::vector<EntityInstanceGpu>().swap(instances);
+    instances = {};
     std::vector<uint8_t>().swap(texAtlas.rgbaLayers);
   }
 };

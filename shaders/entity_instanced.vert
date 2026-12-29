@@ -1,14 +1,5 @@
 #version 460
 
-struct EntityInstanceGpu {
-    mat4 model;
-    vec4 uvRect;
-    uint texLayer;
-    uint tintRgba;
-    uint flags;
-    uint pad0;
-};
-
 layout(std140, set = 0, binding = 0) uniform FrameUniforms {
     mat4 viewProj;
     mat4 invViewProj;
@@ -26,7 +17,7 @@ layout(std140, set = 0, binding = 0) uniform FrameUniforms {
 } ubo;
 
 layout(std430, set = 0, binding = 1) readonly buffer EntityInstanceBuf {
-    EntityInstanceGpu instances[];
+    uvec4 records[]; // EntityPlacement array followed by the EntityStyle palette
 };
 
 layout(push_constant) uniform EntityDrawPC {
@@ -51,11 +42,18 @@ layout(location = 5) flat out uint vFlags;
 layout(location = 6) flat out vec4 vUvRect;
 
 void main() {
-    EntityInstanceGpu inst = instances[gl_InstanceIndex];
-    vec4 localWorld = inst.model * vec4(inPos, 1.0);
+    uvec4 placement = records[gl_InstanceIndex];
+    uint base = placement.w;
+    vec4 uvRect = uintBitsToFloat(records[base+3u]);
+    uvec4 material = records[base+4u];
+    mat4 model = mat4(uintBitsToFloat(records[base]),
+                      uintBitsToFloat(records[base+1u]),
+                      uintBitsToFloat(records[base+2u]),
+                      uintBitsToFloat(uvec4(placement.xyz, material.w)));
+    vec4 localWorld = model * vec4(inPos, 1.0);
     vec3 worldRel = localWorld.xyz + pc.originToCam;
 
-    mat3 m3 = mat3(inst.model);
+    mat3 m3 = mat3(model);
     float det = determinant(m3);
     mat3 normalMat = (abs(det) > 1e-8) ? transpose(inverse(m3)) : mat3(1.0);
     vec3 wn = normalMat * inNormal;
@@ -63,11 +61,11 @@ void main() {
     vNormal = (nLen > 1e-6) ? (wn / nLen) : vec3(0.0, 1.0, 0.0);
 
     vWorldRel = worldRel;
-    vUv = inst.uvRect.xy + inUv * inst.uvRect.zw;
-    vTexLayer = inst.texLayer;
-    vTintRgba = inst.tintRgba;
-    vFlags = inst.flags;
-    vUvRect = inst.uvRect;
+    vUv = uvRect.xy + inUv * uvRect.zw;
+    vTexLayer = material.x;
+    vTintRgba = material.y;
+    vFlags = material.z;
+    vUvRect = uvRect;
 
     vec4 clip = ubo.viewProj * vec4(worldRel, 1.0);
     clip.y = clip.y * pc.bandScaleY + clip.w * pc.bandBiasY;

@@ -1,7 +1,6 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
-#include <cstring>
 #include "viewer_scene.hpp"
 
 namespace viewer {
@@ -56,46 +55,32 @@ inline bool exportPng(Projection& projection, const Camera& camera, const Qualit
   frame.canvasHeight = h;
   const auto view = camera.view(projection.bounds);
   HeadlessSnapshotStats stats;
-  constexpr uint32_t tileWidth = 1024;
-  // 1280 x 1024 including the neural halo fits the preview allocation.
-  const uint32_t rows = frame.denoiseStrength>0 ? 768u : std::min(256u, 512u / frame.ssaa);
-  std::vector<uint8_t> band(size_t(w) * std::min(h,rows) * 4);
-  // Keep the neural network context and pooling grid aligned across tiles.
+  frame.width = w;
+  frame.height = h;
+  frame.cancel = &progress.cancel;
   const float filter = frame.denoiseStrength;
-  const uint32_t border = filter > 0 ? 128u : 0u;
-  for (uint32_t y = 0; y < h; y += rows) {
-    const uint32_t innerH = std::min(rows,h-y);
-    frame.tileY = y - std::min(border,y);
-    frame.height = std::min(h,y+innerH+border) - frame.tileY;
-    for (uint32_t x = 0; x < w; x += tileWidth) {
-      if (progress.cancel) return false;
-      const uint32_t innerW = std::min(tileWidth,w-x);
-      frame.tileX = x - std::min(border,x);
-      frame.width = std::min(w,x+innerW+border) - frame.tileX;
-      std::string error;
-      const uint8_t* rgba = nullptr;
-      for (uint32_t pass=0; pass<samples; pass+=step) {
-        if (progress.cancel) return false;
-        frame.historySamples = pass;
-        frame.accumulateOnly = pass+step < samples;
-        frame.denoiseStrength = frame.accumulateOnly ? 0.f : filter;
-        if (!projection.gpu.draw(frame,view,stats,error,&rgba)) renderFailure(error);
-        progress.fraction = (float(y) + (x+innerW*float(pass+step)/samples)/w * innerH) / h;
-      }
-      for (uint32_t row=0; row<innerH; ++row) {
-        std::memcpy(band.data() + (size_t(row)*w + x)*4,
-                    rgba + (size_t(row+y-frame.tileY)*frame.width+x-frame.tileX)*4, size_t(innerW)*4);
-      }
-      progress.fraction = (float(y) + float(x+innerW)/w * innerH) / h;
+  const uint8_t* rgba = nullptr;
+  std::string error;
+  for (uint32_t pass = 0; pass < samples; pass += step) {
+    if (progress.cancel) return false;
+    frame.historySamples = pass;
+    frame.accumulateOnly = pass + step < samples;
+    frame.denoiseStrength = frame.accumulateOnly ? 0.f : filter;
+    if (!projection.gpu.draw(frame, view, stats, error, &rgba)) {
+      if (progress.cancel && error.empty()) return false;
+      renderFailure(error);
     }
-    if (!writer.writeBandRgba(band.data(),innerH))
-      throw std::runtime_error("PNG 写入失败，请检查磁盘空间");
+    progress.fraction = .9f * float(pass + step) / samples;
   }
+  if (progress.cancel) return false;
+  if (!writer.writeBandRgba(rgba, h))
+    throw std::runtime_error("PNG 写入失败，请检查磁盘空间");
   if (!writer.finish()) throw std::runtime_error("PNG 编码失败");
   if (progress.cancel) return false;
   if (!MoveFileExW(temp.c_str(),output.c_str(),MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     throw std::runtime_error("无法保存 PNG，请检查文件是否被占用");
   cleanup.path.clear();
+  progress.fraction = 1.f;
   return true;
 }
 

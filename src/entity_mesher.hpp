@@ -14,9 +14,12 @@ namespace tuff::vkc {
 // block_display, falling_block, minecart cargo, item-frame wood border) BEFORE ModelBaker::finalizeAssetPack().
 void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, ModelBaker& baker);
 
+// Returns the source skin and block-local quads, before the block atlas is finalized.
+bool buildStaticDetailMesh(const std::string& name, std::string_view state, std::string& skin,
+                           std::vector<BakedQuadGpu>& faces);
 bool hasAnyInstancedBlock(const ModelBaker& baker);
 
-// Builds a hardware-instanced EntityRenderScene (shared template meshes + sorted EntityInstanceGpu batches
+// Builds a hardware-instanced EntityRenderScene (shared template meshes + sorted instance batches
 // + crisp 1:1 EntityTextureAtlas loaded directly from the Minecraft client JAR).
 // Also emits instanced sign boards (unclipped vanilla geometry + 32x32 wood textures) and sign text glyphs
 // into the exact same 1 MDI draw call.

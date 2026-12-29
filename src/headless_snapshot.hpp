@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -59,8 +60,9 @@ struct HeadlessSnapshotConfig {
   std::array<uint32_t,4> fluidLayers{};
   bool filterGlass = false;
   bool showEntities = true, showSigns = true;
-  // A viewer pass reuses the previous single-band output only for an unchanged view.
+  // A viewer pass reuses the previous output only for an unchanged view.
   bool smallerSubmissions = false;
+  const std::atomic<bool>* cancel = nullptr; // checked between completed submissions
   uint32_t historySamples = 0;
   float jitterX = 0, jitterY = 0;
   SliceConfig slice{};
@@ -98,6 +100,7 @@ class GpuRaymarch {
   GpuRaymarch();
   ~GpuRaymarch();
   void release();
+  bool lightGridReady() const;
   bool rayTracingReady(bool hardware=false) const;
   // May be called by a worker while this renderer is otherwise idle.
   bool prepareRayTracing(std::string& error,bool hardware=false);
@@ -105,7 +108,7 @@ class GpuRaymarch {
               const std::array<uint8_t, 16 * 16 * 4>& lightmap,
               const HeadlessSnapshotConfig& capacity, HeadlessSnapshotStats& stats,
               std::string& error, EntityRenderScene* details = nullptr, LoadProgress progress = {});
-  // Pass pixels for a single-band preview. RGBA remains valid until the next draw.
+  // Pass pixels for a complete frame. RGBA remains valid until the next draw.
   // Without pixels the view is streamed to its PNG file.
   bool draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,
             HeadlessSnapshotStats& stats, std::string& error, const uint8_t** pixels = nullptr);

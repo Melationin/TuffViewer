@@ -1,4 +1,5 @@
 #include "assets.hpp"
+#include "texture_decode_scope.hpp"
 #include "json_lite.hpp"
 
 #ifndef NOMINMAX
@@ -38,6 +39,11 @@ template <class T> struct ReleaseCom {
 
 template <class T> using ComPtr = std::unique_ptr<T, ReleaseCom<T>>;
 
+// Non-owning only: never run COM teardown from a TLS destructor or DLL unload.
+thread_local IWICImagingFactory* activeDecodeFactory = nullptr;
+
+} // namespace
+
 struct WicSession {
   bool shouldUninit = false;
   ComPtr<IWICImagingFactory> factory;
@@ -65,6 +71,24 @@ struct WicSession {
   WicSession(const WicSession&) = delete;
   WicSession& operator=(const WicSession&) = delete;
 };
+
+TextureDecodeScope::TextureDecodeScope() {
+  if (!activeDecodeFactory) {
+    owner_ = std::make_unique<WicSession>();
+    activeDecodeFactory = owner_->factory.get();
+  }
+}
+
+TextureDecodeScope::~TextureDecodeScope() {
+  // Clear before releasing the factory, since COM teardown can reenter.
+  if (owner_) activeDecodeFactory = nullptr;
+}
+
+IWICImagingFactory* TextureDecodeScope::factory() const {
+  return activeDecodeFactory;
+}
+
+namespace {
 
 uint16_t readU16LE(const uint8_t* p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -672,15 +696,15 @@ std::vector<uint8_t> makeProceduralTexture(std::string_view name) {
 
 bool decodePngNative(const uint8_t* bytes, size_t byteCount, bool cropAnimatedStrip,
                      uint32_t& outW, uint32_t& outH, std::vector<uint8_t>& outRgba) {
-  WicSession wic;
-  return decodePngNativeWic(wic.factory.get(), bytes, byteCount, cropAnimatedStrip,
+  TextureDecodeScope wic;
+  return decodePngNativeWic(wic.factory(), bytes, byteCount, cropAnimatedStrip,
                             outW, outH, outRgba);
 }
 
 bool decodePngToRgba(const uint8_t* bytes, size_t byteCount, bool cropTopSquare,
                      uint32_t targetW, uint32_t targetH, std::vector<uint8_t>& outRgba) {
-  WicSession wic;
-  return decodePngMemoryWic(wic.factory.get(), bytes, byteCount, cropTopSquare,
+  TextureDecodeScope wic;
+  return decodePngMemoryWic(wic.factory(), bytes, byteCount, cropTopSquare,
                             targetW, targetH, outRgba);
 }
 
@@ -723,21 +747,21 @@ void loadColormapsFromJar(const JarArchive& jar, BiomeColormapData& out) {
   if (!jar.isOpen()) {
     return;
   }
-  WicSession wic;
-  if (!wic.factory) {
+  TextureDecodeScope wic;
+  if (!wic.factory()) {
     return;
   }
   std::vector<uint8_t> pngBytes;
   if (jar.readEntry("assets/minecraft/textures/colormap/grass.png", pngBytes)) {
     std::vector<uint8_t> decoded;
-    if (decodePngMemoryWic(wic.factory.get(), pngBytes.data(), pngBytes.size(),
+    if (decodePngMemoryWic(wic.factory(), pngBytes.data(), pngBytes.size(),
                            false, 256, 256, decoded)) {
       out.grassRgba = std::move(decoded);
     }
   }
   if (jar.readEntry("assets/minecraft/textures/colormap/foliage.png", pngBytes)) {
     std::vector<uint8_t> decoded;
-    if (decodePngMemoryWic(wic.factory.get(), pngBytes.data(), pngBytes.size(),
+    if (decodePngMemoryWic(wic.factory(), pngBytes.data(), pngBytes.size(),
                            false, 256, 256, decoded)) {
       out.foliageRgba = std::move(decoded);
     }
@@ -1490,6 +1514,14 @@ bool StreamingImageWriter::writeBandRgba(const uint8_t* rgba, uint32_t bandRows)
     return false;
   }
   auto& st = *impl_;
+  // WIC WritePixels takes a UINT byte count. Stream conversion scratch only,
+  // without splitting the image into separate render passes.
+  const uint32_t rowsPerWrite = std::max(1u, (16u << 20) / 4u / st.width);
+  while (bandRows > rowsPerWrite) {
+    if (!writeBandRgba(rgba, rowsPerWrite)) return false;
+    rgba += size_t(rowsPerWrite) * st.width * 4;
+    bandRows -= rowsPerWrite;
+  }
   const size_t pixelCount = static_cast<size_t>(st.width) * static_cast<size_t>(bandRows);
   if (st.isBmp) {
     const uint32_t stride = (st.width * 3u + 3u) & ~3u;

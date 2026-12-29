@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "assets.hpp"
+#include "texture_decode_scope.hpp"
 #include "cpu_snapshot.hpp"
 #include "headless_snapshot.hpp"
 #include "model_baker.hpp"
@@ -553,6 +554,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
     }
   }
 
+  TextureDecodeScope textures;
   std::unique_ptr<ModelBaker> owned;
   auto* baker = preparedBaker;
   if (!baker) {
@@ -640,6 +642,13 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
 
   progress.set(LoadProgress::Atlas);
   if (withDetails && !entities.empty()) preInternEntityBlockStates(entities,*baker);
+  // Block-state IDs do not encode pot decorations. Conservatively keep the
+  // textured sides in the per-position pass in scenes with patterned pots.
+  if (withDetails && std::none_of(signs.begin(),signs.end(),[](const auto& data) {
+        return std::any_of(data.sherds.begin(),data.sherds.end(),[](const auto& id) {
+          return id.ends_with("_pottery_sherd");
+        });
+      })) baker->bakePlainPotSides();
   assets = baker->finalizeAssetPack(withDetails);
   if (withDetails && (!entities.empty() || hasAnyInstancedBlock(*baker))) {
     scene.details = buildEntityRenderScene(entities, signs, rmData, *baker, assets,
@@ -859,6 +868,11 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   outResult.viewCount = static_cast<uint32_t>(views.size());
 
   if (opts.backend == Backend::Cpu) {
+    const uint64_t rgbaBytes = uint64_t(snapW) * snapH * 4;
+    if (opts.memoryLimitMB && rgbaBytes > uint64_t(opts.memoryLimitMB) * 1024 * 1024) {
+      outError = "Full CPU image exceeds --max-ram. Reduce the resolution or increase the budget.";
+      return false;
+    }
     CpuSnapshotStats cpuStats{};
     if (!runCpuRaymarchSnapshots(assets, rmData, lightmapRgba, snapCfg, views, cpuStats, outError)) {
       return false;

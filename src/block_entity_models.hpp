@@ -1,8 +1,7 @@
 #pragma once
 
 // Included in entity_mesher.cpp alongside the other MeshBuilder templates.
-// Fixed models share the instanced pass, including the portions extending
-// beyond their owning voxel (standing banners, pot rims, dragon snouts).
+// Both the voxel baker and the raster fallback use these exact meshes.
 uint32_t bannerDye(std::string_view name) {
   constexpr std::string_view colors[]{"white","orange","magenta","light_blue","yellow","lime","pink","gray",
                                       "light_gray","cyan","purple","blue","brown","green","red","black"};
@@ -48,12 +47,8 @@ TexSlice bannerCloth(EntityAtlasBuilder& atlas, std::string_view color, const Sc
   return cloth;
 }
 
-void emitBlockDetail(const std::string& name, std::string_view state, glm::vec3 base,
-                     const SchematicBlockDetail* data, EntityAtlasBuilder& atlas, TemplateLibrary& lib,
-                     std::unordered_map<std::string,TexSlice>& bannerCache, auto& emit) {
-  auto skin=[&](const std::string& path) {
-    return atlas.loadFromJar("assets/minecraft/textures/entity/"+path+".png");
-  };
+void emitHeadOrBody(const std::string& name, std::string_view state, glm::vec3 base,
+                    TemplateLibrary& lib, auto& emit) {
   const glm::vec3 up(0,1,0);
   const auto facing=extractStateProp(state,"facing");
   const float angle=facing=="west" ? 90.f : facing=="north" ? 180.f : facing=="east" ? 270.f : 0.f;
@@ -68,14 +63,82 @@ void emitBlockDetail(const std::string& name, std::string_view state, glm::vec3 
     });
     // The bell and inactive conduit use upward-positive model Y.
     // Undo addMcBox's living-entity X/Y conversion for these two models.
-    emit(id,glm::scale(at(0),glm::vec3(-1,-1,1)),skin("bell/bell_body"));
+    emit(id,glm::scale(at(0),glm::vec3(-1,-1,1)),"bell/bell_body");
   } else if (name=="conduit") {
     auto id=lib.getOrBuild("block/conduit",[](MeshBuilder& m) {
       m.addMcBox({0,24,0},{},{-3,-3,-3},{6,6,6},0,0,0,32,16);
     });
     const auto center=glm::translate(at(0),glm::vec3(0,.5f,0));
-    emit(id,glm::scale(center,glm::vec3(-1,-1,1)),skin("conduit/base"));
-  } else if (name=="end_portal" || name=="end_gateway") {
+    emit(id,glm::scale(center,glm::vec3(-1,-1,1)),"conduit/base");
+  } else {
+    const bool wall=name.find("_wall_")!=std::string::npos;
+    auto mat=at(wall ? angle+180 : rotation);
+    if (wall) mat=glm::translate(mat,glm::vec3(0,.25f,.25f));
+    auto kind=name.substr(0,name.rfind('_'));
+    if (kind.ends_with("_wall")) kind.resize(kind.size()-5);
+    if (kind=="dragon") {
+      auto id=lib.getOrBuild("block/dragon_head",[](MeshBuilder& m) {
+        const glm::vec3 pivot{0,24,0};
+        m.addMcBox(pivot,{},{-6,-1,-24},{12,5,16},0,176,44,256,256);
+        m.addMcBox(pivot,{},{-8,-8,-10},{16,16,16},0,112,30,256,256);
+        for(float x : {-5.f,3.f}) {
+          m.addMcBox(pivot,{},{x,-12,-4},{2,4,6},0,0,0,256,256,x<0);
+          m.addMcBox(pivot,{},{x,-3,-22},{2,2,4},0,112,0,256,256,x<0);
+        }
+        m.addMcBox({0,28,-8},{11.46f,0,0},{-6,0,-16},{12,4,16},0,176,65,256,256);
+      });
+      emit(id,glm::scale(glm::translate(mat,{0,7.986666f/16,0}),glm::vec3(.75f)),"enderdragon/dragon");
+    } else if (kind=="piglin") {
+      auto id=lib.getOrBuild("block/piglin_head",[](MeshBuilder& m) {
+        const glm::vec3 pivot{0,24,0};
+        m.addMcBox(pivot,{},{-5,-8,-4},{10,8,8},0,0,0,64,64);
+        m.addMcBox(pivot,{},{-2,-4,-5},{4,4,1},0,31,1,64,64);
+        for (float side : {-1.f,1.f}) {
+          m.addMcBox(pivot,{},{side>0?2.f:-3.f,-2,-5},{1,2,1},0,2,side>0?4:0,64,64);
+          m.addMcBox({4.5f*side,18,0},{0,0,-30*side},{side>0?0.f:-1.f,0,-2},{1,5,4},0,side>0?51:39,6,64,64);
+        }
+      });
+      emit(id,mat,"piglin/piglin");
+    } else {
+      const bool human=kind=="player" || kind=="zombie";
+      const auto path=kind=="player"?"player/wide/steve":kind=="zombie"?"zombie/zombie":
+                      kind=="creeper"?"creeper/creeper":kind=="wither_skeleton"?"skeleton/wither_skeleton":"skeleton/skeleton";
+      auto id=lib.getOrBuild(human?"block/human_head":"block/skull",[&](MeshBuilder& m) {
+        m.addMcBox({0,24,0},{},{-4,-8,-4},{8,8,8},0,0,0,64,human?64:32);
+        if (human) m.addMcBox({0,24,0},{},{-4,-8,-4},{8,8,8},.25f,32,0,64,64);
+      });
+      emit(id,mat,path);
+    }
+  }
+}
+
+void emitPotSides(TemplateLibrary& lib, const glm::mat4& mat, auto& emit) {
+  const glm::vec3 up(0,1,0);
+  auto face=lib.getOrBuild("block/pot_side",[](MeshBuilder& m) {
+    constexpr float a=7.f/16, u=1.f/16;
+    m.addQuad({-a,1,a},{-a,0,a},{a,0,a},{a,1,a},{u,0},{u,1},{1-u,1},{1-u,0},{0,0,1});
+  });
+  // PotDecorations stores back, left (-X), right (+X), front.
+  const float angles[]={180,-90,90,0};
+  for(int i=0;i<4;++i) {
+    emit(face,glm::rotate(mat,angles[i]*kDegToRad,up),i);
+  }
+}
+
+void emitBlockDetail(const std::string& name, std::string_view state, glm::vec3 base,
+                     const SchematicBlockDetail* data, EntityAtlasBuilder& atlas, TemplateLibrary& lib,
+                     std::unordered_map<std::string,TexSlice>& bannerCache, bool bakedSides, auto& emit) {
+  auto skin=[&](const std::string& path) {
+    return atlas.loadFromJar("assets/minecraft/textures/entity/"+path+".png");
+  };
+  const glm::vec3 up(0,1,0);
+  const auto facing=extractStateProp(state,"facing");
+  const float angle=facing=="west" ? 90.f : facing=="north" ? 180.f : facing=="east" ? 270.f : 0.f;
+  const float rotation=22.5f*float(std::atoi(extractStateProp(state,"rotation").c_str())&15);
+  auto at=[&](float degrees) {
+    return glm::rotate(glm::translate(glm::mat4(1),base),-degrees*kDegToRad,up);
+  };
+  if (name=="end_portal" || name=="end_gateway") {
     auto id=lib.getOrBuild("block/"+name,[&](MeshBuilder& m) {
       if (name=="end_gateway") {
         m.addLocalBox({-.5f,0,-.5f},{.5f,1,.5f});
@@ -118,13 +181,8 @@ void emitBlockDetail(const std::string& name, std::string_view state, glm::vec3 
       }
     });
     emit(neck,mat,skin("decorated_pot/decorated_pot_base"));
-    auto face=lib.getOrBuild("block/pot_side",[](MeshBuilder& m) {
-      constexpr float a=7.f/16, u=1.f/16;
-      m.addQuad({-a,1,a},{-a,0,a},{a,0,a},{a,1,a},{u,0},{u,1},{1-u,1},{1-u,0},{0,0,1});
-    });
-    // PotDecorations stores back, left (-X), right (+X), front.
-    const float angles[]={180,-90,90,0};
-    for(int i=0;i<4;++i) {
+    if (bakedSides) return;
+    auto side = [&](uint32_t face, const glm::mat4& transform, int i) {
       std::string design="decorated_pot_side";
       if (data) {
         const auto id=stripNamespace(data->sherds[i]);
@@ -133,46 +191,13 @@ void emitBlockDetail(const std::string& name, std::string_view state, glm::vec3 
       }
       auto tex=atlas.loadFirstAvailable({"assets/minecraft/textures/entity/decorated_pot/"+design+".png",
                                         "assets/minecraft/textures/entity/decorated_pot/decorated_pot_side.png"},145,76,54);
-      emit(face,glm::rotate(mat,angles[i]*kDegToRad,up),tex);
-    }
+      emit(face,transform,tex);
+    };
+    emitPotSides(lib,mat,side);
   } else {
-    const bool wall=name.find("_wall_")!=std::string::npos;
-    auto mat=at(wall ? angle+180 : rotation);
-    if (wall) mat=glm::translate(mat,glm::vec3(0,.25f,.25f));
-    auto kind=name.substr(0,name.rfind('_'));
-    if (kind.ends_with("_wall")) kind.resize(kind.size()-5);
-    if (kind=="dragon") {
-      auto id=lib.getOrBuild("block/dragon_head",[](MeshBuilder& m) {
-        const glm::vec3 pivot{0,24,0};
-        m.addMcBox(pivot,{},{-6,-1,-24},{12,5,16},0,176,44,256,256);
-        m.addMcBox(pivot,{},{-8,-8,-10},{16,16,16},0,112,30,256,256);
-        for(float x : {-5.f,3.f}) {
-          m.addMcBox(pivot,{},{x,-12,-4},{2,4,6},0,0,0,256,256,x<0);
-          m.addMcBox(pivot,{},{x,-3,-22},{2,2,4},0,112,0,256,256,x<0);
-        }
-        m.addMcBox({0,28,-8},{11.46f,0,0},{-6,0,-16},{12,4,16},0,176,65,256,256);
-      });
-      emit(id,glm::scale(glm::translate(mat,{0,7.986666f/16,0}),glm::vec3(.75f)),skin("enderdragon/dragon"));
-    } else if (kind=="piglin") {
-      auto id=lib.getOrBuild("block/piglin_head",[](MeshBuilder& m) {
-        const glm::vec3 pivot{0,24,0};
-        m.addMcBox(pivot,{},{-5,-8,-4},{10,8,8},0,0,0,64,64);
-        m.addMcBox(pivot,{},{-2,-4,-5},{4,4,1},0,31,1,64,64);
-        for (float side : {-1.f,1.f}) {
-          m.addMcBox(pivot,{},{side>0?2.f:-3.f,-2,-5},{1,2,1},0,2,side>0?4:0,64,64);
-          m.addMcBox({4.5f*side,18,0},{0,0,-30*side},{side>0?0.f:-1.f,0,-2},{1,5,4},0,side>0?51:39,6,64,64);
-        }
-      });
-      emit(id,mat,skin("piglin/piglin"));
-    } else {
-      const bool human=kind=="player" || kind=="zombie";
-      const auto path=kind=="player"?"player/wide/steve":kind=="zombie"?"zombie/zombie":
-                      kind=="creeper"?"creeper/creeper":kind=="wither_skeleton"?"skeleton/wither_skeleton":"skeleton/skeleton";
-      auto id=lib.getOrBuild(human?"block/human_head":"block/skull",[&](MeshBuilder& m) {
-        m.addMcBox({0,24,0},{},{-4,-8,-4},{8,8,8},0,0,0,64,human?64:32);
-        if (human) m.addMcBox({0,24,0},{},{-4,-8,-4},{8,8,8},.25f,32,0,64,64);
-      });
-      emit(id,mat,skin(path));
-    }
+    auto withSkin = [&](uint32_t id, const glm::mat4& mat, const char* path) {
+      emit(id, mat, skin(path));
+    };
+    emitHeadOrBody(name, state, base, lib, withSkin);
   }
 }

@@ -2420,7 +2420,6 @@ AssetPack ModelBaker::finalizeAssetPack() {
 
   AssetPack pack;
   pack.colormaps = colormaps_;
-  pack.hasFluids = usesWater_ || usesLava_;
   pack.blockInfos = blockInfos_;
   for (size_t i = 0; i < pack.blockInfos.size(); ++i) {
     auto& info = pack.blockInfos[i];

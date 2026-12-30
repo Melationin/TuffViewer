@@ -103,30 +103,43 @@ static void checkCpuGridRays() {
   shoot(1.25f,{.25f,.125f,-1},2,false);
 }
 
-static void checkLocalDisplaySplits() {
+static void checkDisplayFaces() {
   using namespace tuff::vkc;
-  for (unsigned crossed : {0u, 7u, 14u}) {
-    std::vector<TranslucentDisplay> panes(16);
-    for (unsigned i=0;i<panes.size();++i) {
-      auto& b=panes[i];
-      b.center={0.f,0.f,float(i)};
-      b.lo={-2.f,-2.f,float(i)-.45f};
-      b.hi={ 2.f, 2.f,float(i)+.45f};
-      if (i==crossed) b.hi[2]+=.2f;
-    }
-    const auto tree=buildDisplayBvh(panes);
-    unsigned crossings=0;
-    for (size_t i=1;i<tree.size();) {
-      if (tree[i+3]==0) { i+=20; continue; }
-      if (tree[i+7]&4u) {
-        const auto right=tree[i+3];
-        check(tree[i+8+3]==0 && tree[right+3]==0,"Overlap escaped the leaf pair");
-        ++crossings;
-      }
-      i+=8;
-    }
-    check(crossings==1,"Incorrect number of crossing display splits");
+  // Nested cubes, a reflection, an axis permutation and a sheared display.
+  // Exceed the parallel build threshold and validate relocated child links.
+  std::vector<TranslucentDisplay> boxes(12288);
+  for(unsigned i=0;i<boxes.size();++i) {
+    auto& b=boxes[i];
+    b.center={0,0,float(i)};
+    b.lo={-64,-64,float(i)-64};
+    b.hi={64,64,float(i)+64};
+    b.inverse={1,0,0,0,1,0,0,0,1};
   }
+  boxes[0].inverse={0,-1,0,1,0,0,0,0,1};
+  boxes[1].inverse[0]=-1;
+  boxes.back().inverse[1]=.5f;
+  const auto tree=buildDisplayBvh(boxes);
+  std::vector<unsigned> seen(boxes.size());
+  auto visit=[&](auto&& self,uint32_t node,unsigned depth)->void {
+    check(depth<=32,"Display BVH stack overflow");
+    const auto right=tree.at(node+3);
+    const auto meta=tree.at(node+7);
+    if(right) {
+      check(meta<3 && right>node+8,"Invalid face split");
+      self(self,node+8,depth+1);
+      self(self,right,depth+1);
+      return;
+    }
+    check(meta>=1 && meta<=4,"Invalid face leaf");
+    for(unsigned i=0;i<meta;++i) {
+      const auto key=tree.at(node+8+i);
+      unsigned id=key>>3,side=key&7u;
+      check(id<seen.size() && side<6 && !(seen[id]&(1u<<side)),"Invalid or duplicate face");
+      seen[id]|=1u<<side;
+    }
+  };
+  visit(visit,tree.at(4),0);
+  for(auto mask:seen) check(mask==63,"Missing display face");
 }
 
 static void checkTextureBounds() {
@@ -743,7 +756,7 @@ int wmain(int argc, wchar_t** argv) try {
   }
   if (argc > 3 && (std::wstring_view(argv[3]) == L"--displays" ||
                    std::wstring_view(argv[3]) == L"--displays-rt")) {
-    checkLocalDisplaySplits();
+    checkDisplayFaces();
     const bool hardware=std::wstring_view(argv[3]) == L"--displays-rt";
     const auto dir=opts.schematicPath.parent_path();
     cam.fov=34;
@@ -783,7 +796,18 @@ int wmain(int argc, wchar_t** argv) try {
         check(sample("local")==expected && sample("local_shuffled")==expected,
               "Overlapping subtree changed colour order or lost pending siblings");
       };
-      if (!raster) checkLocal("local_reference");
+      if (!raster) {
+        checkLocal("local_reference");
+        if (!hardware) {
+          auto ordered=sample("batch_order");
+          check(ordered==sample("batch_ties"),"Equal-depth hits lost or reordered across batches");
+          check(ordered!=sample("batch_eight"),"Missing second batch of transparent faces");
+          auto nested=sample("nested");
+          check(nested[3]>=250 && nested==sample("nested_reverse"),"Nested face order or opacity");
+          auto shear=sample("shear_pair");
+          check(std::abs(int(shear[3])-int(pair[3]))<=1,"Sheared faces lost or double counted");
+        }
+      }
       auto stack=sample("stack");
       check(stack[3]>=253 && stack[0]>stack[1],"Missing near layers in glass stack");
       sample("stack_wall");

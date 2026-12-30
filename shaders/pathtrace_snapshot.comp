@@ -1264,7 +1264,7 @@ void main() {
 #endif
             if (exiting) found=mediumExit(ro,rd,medium,h);
             else found=traceRay(ro,rd,maxD,lod,maxSec,false,unusedTrans,h);
-            if (sceneHasDisplays && bounce==0u)
+            if (ubo.camSec.w!=0 && bounce==0u)
                 layers=displayLayers(ro,rd,0.,found ? h.t : maxD);
             if (!found) {
                 if (bounce!=0u || (pc.flags&64u)==0u) {

@@ -174,6 +174,8 @@ def display_fixtures():
     # thinner one changes which colour is nearest compared to centre order.
     wide = floats("transformation", 0, 0, -0.5, 2, 0, -3, 0, 4, -4, 0, 0, 5, 0, 0, 0, 1)
     pink, blue = "pink_stained_glass", "blue_stained_glass"
+    shear = floats("transformation", 0, .2, -.125, 2, 0, -3, 0, 4, -4, 0, 0, 5, 0, 0, 0, 1)
+    nested = [display(wide, i/64, pink if i%2 else blue) for i in range(12)]
     local = [display(matrix, -.25, blue), display(wide), display(wide, 1, blue), display(matrix, .75)]
     reference = [display(matrix, i*.5, colour) for i, colour in enumerate((pink, blue, blue, pink))]
     opposite = [display(matrix, i*.5, colour) for i, colour in enumerate((blue, pink, pink, blue))]
@@ -183,6 +185,11 @@ def display_fixtures():
     groups = [display(thin, i/2048, pink if i < 4096 else blue, 0 if i in (20, 8171) else 3)
               for i in range(8192)]
     for name, entities in [("groups", groups), ("groups_opaque", groups + [display(matrix, -1, "stone")]),
+                           ("batch_ties", [display(matrix, 0, pink if i < 8 else blue) for i in range(12)]),
+                           ("batch_order", [display(matrix, i/32, pink if i < 8 else blue) for i in range(12)]),
+                           ("batch_eight", [display(matrix, i/32, pink) for i in range(8)]),
+                           ("nested", nested), ("nested_reverse", nested[::-1]),
+                           ("shear_pair", [display(shear), display(shear, .0625)]),
                            ("local", local), ("local_reference", reference), ("local_back", opposite),
                            ("local_shuffled", [local[i] for i in (2, 0, 3, 1)]),
                            ("stack", stack), ("stack_wall", stack),

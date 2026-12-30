@@ -41,7 +41,6 @@ struct BiomeColormapData {
 
 struct AssetPack {
   TextureAtlasArray blockTextures;
-  bool hasFluids = true; // Generic packs may be used with arbitrary worlds.
   std::vector<BlockRenderInfo> blockInfos; // indexed by runtime block state ID (0 = air)
   std::vector<BakedQuadGpu> bakedQuads;    // template quads for RL_CustomModel
   std::vector<RaymarchBoxGpu> raymarchBoxes; // local [0..1] AABBs for experimental DDA raymarcher

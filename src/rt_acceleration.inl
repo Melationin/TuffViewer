@@ -117,7 +117,6 @@ bool buildStructures(std::vector<Acceleration>& target,
 std::vector<Acceleration> displayAcceleration;
 uint32_t displayGroups=0;
 bool buildDisplayAcceleration(std::vector<uint32_t>& data, size_t capacity, std::string& error) {
-  constexpr uint32_t groupSize=4096;
   VkPhysicalDeviceAccelerationStructurePropertiesKHR caps{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
   VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&caps};
@@ -126,24 +125,12 @@ bool buildDisplayAcceleration(std::vector<uint32_t>& data, size_t capacity, std:
     error="Insufficient acceleration structure bindings"; return false;
   }
   std::vector<VkAabbPositionsKHR> boxes;
-  // Header points to the primitive ID -> subtree root table. A node with
-  // n leaves occupies 20*n + 8*(n-1) words. Never cut through touching
-  // or intersecting siblings: their order must be resolved inside one group.
-  const auto base=uint32_t(data.size());
-  data[0]=base;
+  // The face builder already partitioned disjoint Ray Query groups.
   auto f=[&](uint32_t i){return std::bit_cast<float>(data.at(i));};
-  auto cut=[&](auto&& self,uint32_t i,uint32_t end)->void {
-    auto right=data[i+3], split=data[i+7];
-    const unsigned count=(end-i+8)/28;
-    if(right && count>groupSize && split<3 && f(i+12+split)<f(right+split)){
-      self(self,i+8,right);
-      self(self,right,end);
-    }else{
-      data.push_back(i);
-      boxes.push_back({f(i),f(i+1),f(i+2),f(i+4),f(i+5),f(i+6)});
-    }
-  };
-  cut(cut,1,base);
+  for(size_t j=data[0];j<data.size();++j) {
+    const auto i=data[j];
+    boxes.push_back({f(i),f(i+1),f(i+2),f(i+4),f(i+5),f(i+6)});
+  }
   if (data.size()>capacity) {error="Group table exceeds storage buffer range";return false;}
   if(boxes.empty() || boxes.size()>caps.maxPrimitiveCount){error="Bad group count";return false;}
   const bool ok=buildStructures(displayAcceleration,caps,0,error,[&](auto build,auto lastAddress,auto& instances) {

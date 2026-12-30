@@ -12,9 +12,6 @@
 #endif
 
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(constant_id = 0) const bool sceneHasFluids = true;
-layout(constant_id = 1) const bool skipEmpty = false;
-layout(constant_id = 2) const bool sceneHasAxisModels = true;
 #ifdef DDA_PROFILE
 #include "dda_profile.glsl"
 #else
@@ -342,7 +339,7 @@ struct TransState {
 // Flush the portion preceding a water/glass voxel before that voxel
 // contributes to the ray. Never blend a layer twice across intervals.
 void displaysBefore(vec3 ro, vec3 rd, float t, inout TransState ts) {
-    if (!sceneHasDisplays || ubo.camSec.w==0 || t<=displayStart) return;
+    if (ubo.camSec.w==0 || t<=displayStart) return;
     vec4 layers=displayLayers(ro,rd,displayStart,t);
     ts.accum+=ts.remain*layers.rgb;
     ts.remain*=1.-layers.a;
@@ -651,7 +648,7 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         return false;
     }
 
-    if (sceneHasDisplays && layer!=1u && layer!=3u)
+    if (ubo.camSec.w!=0 && layer!=1u && layer!=3u)
         displaysBefore(ro,rd,tVox,ts);
     uint quadCount = blocks[stateId].bakedQuadCount;
     if (quadCount > 0u || layer == 4u) {
@@ -661,7 +658,7 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         vec3 roL = ro - vec3(gv);
         if (quadCount != 0u && !intersectsModel(quadOffset, roL, rd, invRd)) {
             // Waterlogged blocks can contain fluid outside their solid model.
-            if (!sceneHasFluids || (blocks[stateId].fluidData & 0xf000u) == 0u) return false;
+            if ((blocks[stateId].fluidData & 0xf000u) == 0u) return false;
             quadCount = 0u;
         }
         float bestT = rayLimit;
@@ -671,7 +668,7 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         candHit.hit = false;
 
         BEGIN_TIME(quadTicks);
-        bool axisModel = sceneHasAxisModels && (meta & (1u << 24)) != 0u;
+        bool axisModel = (meta & (1u << 24)) != 0u;
         bool useMask = axisModel && quadCount >= 4u && quadCount <= 64u;
         uvec2 remaining = uvec2(0u);
         if (useMask) {
@@ -784,9 +781,9 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         }
         END_TIME(quadTicks);
 #ifdef DDA_PROFILE
-        if (sceneHasFluids && (blocks[stateId].fluidData & 0xf000u) != 0u) COUNT(fluids);
+        if ((blocks[stateId].fluidData & 0xf000u) != 0u) COUNT(fluids);
 #endif
-        if (sceneHasFluids && (blocks[stateId].fluidData & 0xf000u) != 0u &&
+        if ((blocks[stateId].fluidData & 0xf000u) != 0u &&
             TIMED_TEST(fluidTicks, traceFluid(gv, stateId, ro, rd, rdDx, rdDy, tVox, tEnd, entryDir, bestT,
                        volumetricTrans, ts, outHit))) return true;
         if (!gotHit) {
@@ -1238,7 +1235,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
                         break;
                     }
                 } else if (boxCount == 0u && uLayer == 5u) {
-                    if (sceneHasDisplays) displaysBefore(ro,rd,tCur,ts);
+                    if (ubo.camSec.w!=0) displaysBefore(ro,rd,tCur,ts);
                     bool skipUniformTrans = uniformSid == ts.prevSid && (blocks[uniformSid].meta & 32u) != 0u;
                     if (skipUniformTrans) {
                         if (volumetricTrans) {
@@ -1271,7 +1268,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
         } else {
             COUNT(emptySections);
             resetTransMedia(ts);
-            if (skipEmpty) {
+            if (ubo.maxCustomDraws.x != 0u) { // Skip table appended to sectionGrid.
                 uint base = pc.dimSecX * pc.dimSecY * pc.dimSecZ;
                 uvec3 size = (uvec3(pc.dimSecX,pc.dimSecY,pc.dimSecZ)+3u)>>2;
                 uvec3 cell = uvec3(sec)>>2;
@@ -1306,7 +1303,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     }
 
     END_TIME(traversalTicks);
-    if (sceneHasDisplays || (pc.flags & 65536u)!=0u) {
+    if (ubo.camSec.w!=0 || (pc.flags & 65536u)!=0u) {
         if (hit.hit) displayLimit=min(displayLimit,hit.t);
         displayForeground=vec4(ts.accum,ts.remain);
     }
@@ -1343,7 +1340,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     vec3 lm = texture(uLightmap, lightUv).rgb;
     vec3 lit = hit.albedo.rgb * lm * dirShade * ao;
 
-    bool lavaHit = sceneHasFluids && (blocks[hit.stateId].fluidData & 0x10000u) != 0u;
+    bool lavaHit = (blocks[hit.stateId].fluidData & 0x10000u) != 0u;
     if (lavaHit) lit = hit.albedo.rgb;
     if (!lavaHit && (pc.flags & 1u) != 0u) {
         vec3 sunD = normalize(ubo.sunDir.xyz);
@@ -1411,7 +1408,7 @@ vec3 traceSample(vec2 uv, float diffScale, float depth) {
         vec4 clip=ubo.viewProj*vec4((ro-baseRo)+rd*displayLimit,1.);
         guideDepth=max(guideDepth,clip.w>0. ? clamp(clip.z/clip.w,0.,1.) : 1.);
     }
-    if (!sceneHasDisplays || ubo.camSec.w==0) return under;
+    if (ubo.camSec.w==0) return under;
     if (displayStart>=displayLimit) return under;
     vec4 layers=displayLayers(ro,rd,displayStart,displayLimit);
     uncovered=before+(uncovered-before)*(1.-layers.a);

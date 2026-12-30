@@ -5,7 +5,7 @@
 namespace tuff::vkc {
 
 // A mostly occupied 64-block grid adds a dependent load without skipping
-// much work. Keep the old pipeline for those scenes unless a parent is empty.
+// much work. Omit the skip table in that case unless a parent is empty.
 inline bool useSectionSkips(const std::vector<int32_t>& masks) {
   size_t empty=0;
   for (auto m : masks) {

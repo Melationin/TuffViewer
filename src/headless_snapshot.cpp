@@ -6,6 +6,7 @@
 #include "section_skips.hpp"
 #include "model_bounds.hpp"
 #include "display_bvh.hpp"
+#include "pipeline_store.hpp"
 #include <span>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -292,9 +293,9 @@ struct HeadlessCtx {
   VkPipeline profilePipeline = VK_NULL_HANDLE, singlePipeline = VK_NULL_HANDLE;
   VkPipeline rayProbes[2]{};
   VkPipeline bouncePipeline = VK_NULL_HANDLE, denoisePipeline = VK_NULL_HANDLE;
-  bool hasSceneFluids = false, supportsPaths = false;
+  bool supportsPaths = false;
   uint32_t displayBasePlusOne = 0;
-  bool skipEmpty = false, hasAxisModels = false;
+  bool skipEmpty = false;
   EmissivePalette lightPalette{};
   bool lightGridReady = false;
   BuiltEmissiveGrid lights;
@@ -364,6 +365,8 @@ struct HeadlessCtx {
   uint32_t maxDraws = 1;
 
   #include "rt_acceleration.inl"
+
+  PipelineStore pipelines;
 
   ~HeadlessCtx() {
     if (device != VK_NULL_HANDLE) {
@@ -445,6 +448,7 @@ struct HeadlessCtx {
       vmaDestroyAllocator(allocator);
     }
     if (device != VK_NULL_HANDLE) {
+      pipelines.close(device);
       vkDestroyDevice(device, nullptr);
     }
     if (instance != VK_NULL_HANDLE) {
@@ -924,6 +928,7 @@ struct HeadlessCtx {
       error = "vkCreateDevice(headless) failed: " + vkResultStr(res);
       return false;
     }
+    pipelines.open(device, best.props);
     vkGetDeviceQueue(device, queueFamily, 0, &queue);
 
     VmaAllocatorCreateInfo vmaCi{};
@@ -1175,7 +1180,7 @@ struct HeadlessCtx {
     return true;
   }
 
-  bool createComputePipeline(const std::filesystem::path& shaderDir, bool hasFluids, std::string& error,
+  bool createComputePipeline(const std::filesystem::path& shaderDir, std::string& error,
                              LoadProgress progress) {
     const uint32_t bindingCount = supportsRayQuery ? 20 : supportsPaths ? 18 : profileStages ? 12 : 11;
     const VkDescriptorSetLayoutBinding bindings[] = {
@@ -1229,12 +1234,11 @@ struct HeadlessCtx {
     }
 
     const auto shader = resolveSnapshotShaderPath(shaderDir);
-    if (!buildSceneShader(shader, hasFluids, pipeline, error)) return false;
+    if (!buildSceneShader(shader, pipeline, error)) return false;
     progress.set(LoadProgress::SinglePipeline);
-    if (!buildSceneShader(shader.parent_path()/"raymarch_single.comp.spv", hasFluids, singlePipeline, error)) return false;
+    if (!buildSceneShader(shader.parent_path()/"raymarch_single.comp.spv", singlePipeline, error)) return false;
     if (profileStages && !buildComputeShader(shader.parent_path() / (shaderClock ? "dda_clock.spv" : "dda_counts.spv"),
-                                             hasFluids, profilePipeline, error)) return false;
-    hasSceneFluids = hasFluids;
+                                             profilePipeline, error)) return false;
     bounceShader = shader.parent_path() / "pathtrace_parallel.comp.spv";
     return bindComputeBuffers(bindingCount,error);
   }
@@ -1245,10 +1249,10 @@ struct HeadlessCtx {
   bool usesDisplayQuery(VkPipeline handle) const {
     return std::find(displayQueryPipelines.begin(),displayQueryPipelines.end(),handle)!=displayQueryPipelines.end();
   }
-  bool buildSceneShader(const std::filesystem::path& path, bool fluids, VkPipeline& result, std::string& error) {
+  bool buildSceneShader(const std::filesystem::path& path, VkPipeline& result, std::string& error) {
     if (!displayAcceleration.empty()) {
       auto variant=path.parent_path()/("display_"+path.filename().string());
-      if (buildComputeShader(variant,fluids,result,error)) {
+      if (buildComputeShader(variant,result,error)) {
         displayQueryPipelines.push_back(result);
         std::printf("[DisplayBVH] Ray Query active: %s\n",variant.filename().string().c_str());
         return true;
@@ -1256,10 +1260,10 @@ struct HeadlessCtx {
       std::fprintf(stderr,"[DisplayBVH] Software fallback: %s\n",error.c_str());
       error.clear();
     }
-    return buildComputeShader(path,fluids,result,error);
+    return buildComputeShader(path,result,error);
   }
 
-  bool buildComputeShader(const std::filesystem::path& spvPath, bool hasFluids,
+  bool buildComputeShader(const std::filesystem::path& spvPath,
                           VkPipeline& result, std::string& error) {
     std::vector<uint32_t> code;
     if (!readSpirvWords(spvPath, code, error)) {
@@ -1283,25 +1287,18 @@ struct HeadlessCtx {
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
-    // Strip the complete fluid intersection code at pipeline creation for
-    // dry schematics, including scenes with the synthetic water palette slot.
-    const VkBool32 features[] = {hasFluids ? VK_TRUE : VK_FALSE, skipEmpty ? VK_TRUE : VK_FALSE,
-                                 hasAxisModels ? VK_TRUE : VK_FALSE, displayBasePlusOne ? VK_TRUE : VK_FALSE};
-    const VkSpecializationMapEntry map[] = {{0u,0u,4u},{1u,4u,4u},{2u,8u,4u},{3u,12u,4u}};
-    const VkSpecializationInfo specialization{4u,map,sizeof(features),features};
-    cpci.stage.pSpecializationInfo = &specialization;
     cpci.layout = pipelineLayout;
-    res = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &result);
+    res = vkCreateComputePipelines(device, pipelines.forBuild(), 1, &cpci, nullptr, &result);
     vkDestroyShaderModule(device, mod, nullptr);
     if (res != VK_SUCCESS) {
       error = "vkCreateComputePipelines failed: " + vkResultStr(res);
       return false;
     }
-    if (executableStats) printShaderStats(result,spvPath,hasFluids);
+    if (executableStats) printShaderStats(result,spvPath);
     return true;
   }
 
-  void printShaderStats(VkPipeline handle, const std::filesystem::path& path, bool fluids) const {
+  void printShaderStats(VkPipeline handle, const std::filesystem::path& path) const {
     auto stats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
         vkGetDeviceProcAddr(device,"vkGetPipelineExecutableStatisticsKHR"));
     VkPipelineExecutableInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
@@ -1311,7 +1308,7 @@ struct HeadlessCtx {
     std::vector<VkPipelineExecutableStatisticKHR> data(n);
     for (auto& item : data) item.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
     if (stats(device,&info,&n,data.data())!=VK_SUCCESS) return;
-    std::cout << path.filename().string() << " fluids=" << fluids << '\n';
+    std::cout << path.filename().string() << '\n';
     for (uint32_t i=0; i<n; ++i) {
       const auto& item = data[i];
       std::cout << "  " << item.name << " = ";
@@ -1891,16 +1888,16 @@ struct HeadlessCtx {
       gpci.pColorBlendState = &cb;
       gpci.pDynamicState = &dyn;
       gpci.layout = entitySeedPipelineLayout;
-      const VkResult res = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &entitySeedPipeline);
+      const VkResult res = vkCreateGraphicsPipelines(device, pipelines.forBuild(), 1, &gpci, nullptr, &entitySeedPipeline);
       if (res==VK_SUCCESS && stencilLayers) {
         // Seed only the opaque depth. Blend the saved background exactly once, last.
         rci.depthAttachmentFormat=rci.stencilAttachmentFormat=VK_FORMAT_D32_SFLOAT_S8_UINT;
         cbAtt.colorWriteMask=0;
-        if (vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gpci,nullptr,&glassSeed)!=VK_SUCCESS)
+        if (vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassSeed)!=VK_SUCCESS)
           stencilLayers=0;
         ds.depthTestEnable=ds.depthWriteEnable=VK_FALSE;
         behind(cbAtt);
-        if (stencilLayers && vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gpci,nullptr,&glassBackground)!=VK_SUCCESS)
+        if (stencilLayers && vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassBackground)!=VK_SUCCESS)
           stencilLayers=0;
         // Stamp only saturated samples at the near plane for hierarchical depth rejection.
         gpci.stageCount=1; // no fragment shader or colour writes
@@ -1910,7 +1907,7 @@ struct HeadlessCtx {
         ds.front={VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,
                   VK_COMPARE_OP_EQUAL,0xff,0,stencilLayers};
         ds.back=ds.front;
-        if (stencilLayers && vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gpci,nullptr,&glassSeal)!=VK_SUCCESS)
+        if (stencilLayers && vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassSeal)!=VK_SUCCESS)
           glassSeal=VK_NULL_HANDLE;
       }
       vkDestroyShaderModule(device, vs, nullptr);
@@ -2021,7 +2018,7 @@ struct HeadlessCtx {
       gpci.pColorBlendState = &cb;
       gpci.pDynamicState = &dyn;
       gpci.layout = entityDrawPipelineLayout;
-      VkResult res = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &entityDrawPipeline);
+      VkResult res = vkCreateGraphicsPipelines(device, pipelines.forBuild(), 1, &gpci, nullptr, &entityDrawPipeline);
       if (res==VK_SUCCESS && !scene.alphaParts.empty()) {
         // Reuse the exact vertex layout, texture sets and MSAA attachments.
         // Seeded depth rejects hidden layers, but glass never occludes glass.
@@ -2033,7 +2030,7 @@ struct HeadlessCtx {
         cbAtt.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE;
         cbAtt.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         cbAtt.alphaBlendOp=VK_BLEND_OP_ADD;
-        res=vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gpci,nullptr,&entityBlendPipeline);
+        res=vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&entityBlendPipeline);
       }
       if (res==VK_SUCCESS && entityBvhInstances) {
         auto createRayPipelines=[&](const char* shader) {
@@ -2060,7 +2057,7 @@ struct HeadlessCtx {
             // Both ray pipelines output the same per-sample colour and reverse
             // depth as the mesh passes, including tiles and orthographic views.
             if (!scene.alphaParts.empty())
-              ok=vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&ray,nullptr,&entityRayAlpha)==VK_SUCCESS;
+              ok=vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&ray,nullptr,&entityRayAlpha)==VK_SUCCESS;
             translucent=VK_FALSE;
             auto depth=ds;
             depth.depthWriteEnable=VK_TRUE;
@@ -2071,7 +2068,7 @@ struct HeadlessCtx {
             color.pAttachments=&opaque;
             ray.pColorBlendState=&color;
             if (ok && scene.entityBatchCount)
-              ok=vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&ray,nullptr,&entityRayOpaque)==VK_SUCCESS;
+              ok=vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&ray,nullptr,&entityRayOpaque)==VK_SUCCESS;
           }
           if (screen) vkDestroyShaderModule(device,screen,nullptr);
           if (trace) vkDestroyShaderModule(device,trace,nullptr);
@@ -2108,7 +2105,7 @@ struct HeadlessCtx {
                     VK_COMPARE_OP_GREATER,0xff,0xff,stencilLayers};
           ds.back=ds.front;
           behind(cbAtt);
-          if (vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gpci,nullptr,&glassDraw)!=VK_SUCCESS)
+          if (vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassDraw)!=VK_SUCCESS)
             stencilLayers=0;
           vkDestroyShaderModule(device,early,nullptr);
         } else {
@@ -2247,10 +2244,10 @@ bool GpuRaymarch::prepareRayTracing(std::string& error,bool hardware) {
     } catch (...) { impl_->releaseAcceleration(); throw; }
   }
   const auto shader=hardware ? impl_->bounceShader.parent_path()/"path_query_parallel.comp.spv" : impl_->bounceShader;
-  if (!impl_->buildSceneShader(shader,impl_->hasSceneFluids,pipeline,error)) return false;
+  if (!impl_->buildSceneShader(shader,pipeline,error)) return false;
 #ifndef TUFF_NO_OIDN
   if (!impl_->denoisePipeline && !impl_->buildComputeShader(impl_->bounceShader.parent_path() / "path_oidn_guides.comp.spv",
-                                 false, impl_->denoisePipeline, error)) {
+                                 impl_->denoisePipeline, error)) {
     vkDestroyPipeline(impl_->device,pipeline,nullptr);
     return false;
   }
@@ -2319,8 +2316,7 @@ bool GpuRaymarch::upload(
       for (uint32_t i = 0; i < block.bakedQuadCount; ++i)
         packAxisPlane(planes[block.bakedQuadOffset + i]);
     }
-    ctx.hasAxisModels = !planes.empty();
-    const auto& quads = ctx.hasAxisModels ? planes : assets.bakedQuads;
+    const auto& quads = planes.empty() ? assets.bakedQuads : planes;
     if (!ctx.uploadStorageBuffer(quads.data(), VkDeviceSize(quads.size()) * sizeof(BakedQuadGpu),
                                  ctx.raymarchBoxBuffer, outError)) return false;
   }
@@ -2344,9 +2340,8 @@ bool GpuRaymarch::upload(
   }
   std::vector<uint32_t> displayData;
   if (details && !details->displays.empty()) {
-    displayData=buildDisplayBvh(details->displays);
+    displayData=buildDisplayBvh(details->displays,details->entityHardwareRT && ctx.supportsRayQuery);
     if (details->entityHardwareRT && ctx.supportsRayQuery) {
-      const auto originalSize=displayData.size();
       const auto capacity=ctx.limits.maxStorageBufferRange/sizeof(uint32_t);
       try {
         if (rmWorld.brickVoxels.size()>=capacity ||
@@ -2355,7 +2350,7 @@ bool GpuRaymarch::upload(
       } catch (const std::exception& ex) {
         std::fprintf(stderr,"[DisplayBVH] Software fallback: %s\n",ex.what());
         ctx.releaseStructures(ctx.displayAcceleration);
-        displayData.resize(originalSize);
+        displayData.resize(displayData[0]);
         displayData[0]=0;
         outError.clear();
       }
@@ -2413,10 +2408,13 @@ bool GpuRaymarch::upload(
   }
   if (timings && graphics) timings->graphicsMs=timer.lap();
   progress.set(LoadProgress::Pipeline);
-  if (!ctx.createComputePipeline(cfg.shaderDir, assets.hasFluids, outError, progress)) {
+  if (!ctx.createComputePipeline(cfg.shaderDir, outError, progress)) {
     return false;
   }
 
+  // Publish the base pipelines while this window is still open. Later variants
+  // (entity depth, path tracing) are captured on device teardown.
+  ctx.pipelines.flush(ctx.device);
   if (timings) timings->pipelinesMs=timer.lap();
   const auto uploadEnd = std::chrono::steady_clock::now();
   outStats.uploadMs = std::chrono::duration<double, std::milli>(uploadEnd - uploadStart).count();
@@ -2614,7 +2612,9 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     ubo.maxMeshletsPerBin[3] = uint32_t(std::clamp(cfg.bounceStrength, 0.f, 1.f)*1000.f + .5f);
   }
   if (!cfg.rayTracing) {
-    // DDA reuses two path-tracing slots. Include them in the history key.
+    // DDA shares these slots with path tracing. The skip table is optional
+    // and follows the section grid only when it fits and is useful.
+    ubo.maxCustomDraws[0] = ctx.skipEmpty ? 1u : 0u;
     ubo.maxMeshletsPerBin[3] = ctx.mediumBasePlusOne;
     if (cfg.volumetricTranslucent)
       ubo.maxMeshletsPerBin[2] = std::bit_cast<uint32_t>(cfg.mediumAbsorption());
@@ -2674,8 +2674,8 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
                       : clampedSsaa==1 ? "dda_entities_single.spv" : "dda_entities_multi.spv";
     if (!detail) {
       const auto path=ctx.bounceShader.parent_path()/name;
-      if (cfg.profileGroups ? !ctx.buildComputeShader(path,ctx.hasSceneFluids,detail,outError)
-                            : !ctx.buildSceneShader(path,ctx.hasSceneFluids,detail,outError)) return false;
+      if (cfg.profileGroups ? !ctx.buildComputeShader(path,detail,outError)
+                            : !ctx.buildSceneShader(path,detail,outError)) return false;
     }
     pipeline = detail;
   }
@@ -2686,7 +2686,7 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     }
     auto& probe=ctx.rayProbes[cfg.hardwareRT];
     const auto path=ctx.bounceShader.parent_path()/(cfg.hardwareRT ? "count_query.comp.spv" : "count_dda.comp.spv");
-    if (!probe && !ctx.buildComputeShader(path,ctx.hasSceneFluids,probe,outError)) return false;
+    if (!probe && !ctx.buildComputeShader(path,probe,outError)) return false;
     pipeline=probe;
   }
   double gpuMs = 0.0;

@@ -37,7 +37,7 @@ foreach($withOidn in @($true,$false)){
   foreach ($base in 'raymarch_parallel.comp','raymarch_single.comp','dda_entities_single','dda_entities_multi','pathtrace_parallel.comp','path_query_parallel.comp') {
     if ("display_${base}.spv" -notin $shaders.Name) { throw "Missing display shader $base" }
   }
-  if ($shaders.Count -ne (19+[int]$withOidn) -or 'entity_query.frag.spv' -notin $shaders.Name -or 'entity_bvh.frag.spv' -notin $shaders.Name -or 'entity_glass.frag.spv' -notin $shaders.Name -or
+  if ($shaders.Count -ne (20+[int]$withOidn) -or 'composite.comp.spv' -notin $shaders.Name -or 'entity_query.frag.spv' -notin $shaders.Name -or 'entity_bvh.frag.spv' -notin $shaders.Name -or 'entity_glass.frag.spv' -notin $shaders.Name -or
       'dda_entities_single.spv' -notin $shaders.Name -or 'dda_entities_multi.spv' -notin $shaders.Name -or
       'pathtrace_parallel.comp.spv' -notin $shaders.Name -or 'path_query_parallel.comp.spv' -notin $shaders.Name -or
       ('path_oidn_guides.comp.spv' -in $shaders.Name) -ne $withOidn -or
@@ -63,7 +63,7 @@ foreach($withOidn in @($true,$false)){
 $archive=[IO.Compression.ZipFile]::Open("$stage\$sourceName",'Create')
 try {
   foreach($name in @('src','include','icons','shaders','third_party','tests','docs','packaging','resources','LICENSE','CMakeLists.txt','CMakePresets.json','README.md','.gitignore')){
-    foreach($item in (Get-ChildItem -LiteralPath "$src\$name" -File -Force -Recurse | Sort-Object FullName)){
+    foreach($item in (Get-ChildItem -LiteralPath "$src\$name" -File -Force -Recurse | Where-Object { $_.Directory.Name -ne "__pycache__" } | Sort-Object FullName)){
       if($item.Extension -in '.jar','.litematic','.nbt','.schem','.pyc','.obj','.exe','.log','.tmp'){throw "Unwanted input: $item"}
       $relative=[IO.Path]::GetRelativePath($src,$item.FullName).Replace('\','/')
       [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$item.FullName,"TuffViewer/$relative",'Optimal')

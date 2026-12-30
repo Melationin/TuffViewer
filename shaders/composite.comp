@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=8,local_size_y=8) in;
+layout(std140, set = 0, binding = 0) uniform FrameUniforms {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 frustumPlanes[6];
+    ivec4 camSec;
+    vec4 camFract;
+    vec4 fogColor;
+    vec4 skyZenith;
+    vec4 sunDir;
+    uvec4 maxDrawsPerPass;
+    uvec4 maxMeshletsPerBin;
+    uvec4 maxCustomDraws;
+    vec4 sliceBounds;
+    vec4 lodParams;
+} ubo;
+layout(push_constant) uniform Presentation {
+    layout(offset=28) uint flags;
+    uint width;
+    uint height;
+    uint color;
+    uint resolved;
+} pc;
+layout(std430,binding=9) readonly buffer Foreground { uint rgba[]; };
+layout(std430,binding=10) buffer PresentationBuffer { uint outputPixels[]; };
+#include "sky.glsl"
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(p,uvec2(pc.width,pc.height)))) return;
+    uint i = p.y*pc.width+p.x;
+    // A raster resolve stores premultiplied RGBA in the presentation buffer.
+    // DDA stores straight RGBA in its separate accumulation history.
+    uint raw = pc.resolved != 0 ? outputPixels[i] : rgba[i];
+    uint a = raw >> 24;
+    if (a == 255u) { outputPixels[i] = raw; return; }
+    vec3 sky;
+    if ((pc.flags & 64u) != 0u) sky = unpackUnorm4x8(pc.color).rgb;
+    else {
+        vec2 uv = (vec2(p)+0.5)/vec2(pc.width,pc.height);
+        sky = evaluateSky((pc.flags & 8u) != 0u ? ubo.frustumPlanes[0].xyz : rayDirForUv(uv));
+    }
+    uvec3 c = (uvec3(raw) >> uvec3(0,8,16)) & 255u;
+    if (pc.resolved != 0 && a != 0u) c = min(uvec3(255),(c*255u+a/2u)/a);
+    vec3 rgb = vec3(c)*(float(a)/255.) + sky*float(255u-a);
+    outputPixels[i] = packUnorm4x8(vec4(floor(rgb+0.5)/255.,1.));
+}

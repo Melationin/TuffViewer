@@ -69,6 +69,8 @@ bool Renderer::drawFrame(const vkc::HeadlessSnapshotConfig& frame, const vkc::Sn
   layer.overrideSky=true;
   layer.backgroundRgba=0;
   if (!onCpu()) {
+    if (!frame.overrideSky || (frame.backgroundRgba >> 24))
+      return gpu.draw(layer,view,metrics,error,pixels,&frame,capture);
     if (!gpu.draw(layer,view,metrics,error,pixels)) return false;
   } else {
     if (frame.rayTracing) { error = "Path tracing requires the GPU backend"; return false; }

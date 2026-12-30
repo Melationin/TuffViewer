@@ -63,14 +63,14 @@ file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 add_custom_command(
   OUTPUT "${DDA_SHADER_SPV}"
   COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${DDA_SHADER_SRC}" -o "${DDA_SHADER_SPV}"
-  DEPENDS "${DDA_SHADER_SRC}" shaders/display.glsl shaders/sample_group.glsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fluid.glsl"
+  DEPENDS "${DDA_SHADER_SRC}" shaders/sky.glsl shaders/display.glsl shaders/sample_group.glsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fluid.glsl"
   COMMENT "Compiling Vulkan 1.3 SPIR-V shader raymarch_snapshot.comp"
   VERBATIM
 )
 set(DDA_SINGLE_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/raymarch_single.comp.spv")
 add_custom_command(OUTPUT "${DDA_SINGLE_SPV}"
   COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O -DDDA_SINGLE "${DDA_SHADER_SRC}" -o "${DDA_SINGLE_SPV}"
-  DEPENDS "${DDA_SHADER_SRC}" shaders/display.glsl shaders/fluid.glsl VERBATIM)
+  DEPENDS "${DDA_SHADER_SRC}" shaders/sky.glsl shaders/display.glsl shaders/fluid.glsl VERBATIM)
 set(DDA_RT_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/pathtrace_parallel.comp.spv")
 add_custom_command(OUTPUT "${DDA_RT_SPV}"
   COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pathtrace_snapshot.comp" -o "${DDA_RT_SPV}"
@@ -97,7 +97,11 @@ if(TUFF_WITH_OIDN)
     COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${CMAKE_CURRENT_SOURCE_DIR}/shaders/path_denoise.comp" -o "${DDA_DENOISE_SPV}"
     DEPENDS shaders/path_denoise.comp shaders/path_output.glsl VERBATIM)
 endif()
-set(DDA_ENTITY_SPV)
+set(DDA_ENTITY_SPV "${CMAKE_CURRENT_BINARY_DIR}/shaders/composite.comp.spv")
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/shaders/composite.comp.spv"
+  COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O
+          "${CMAKE_CURRENT_SOURCE_DIR}/shaders/composite.comp" -o "${CMAKE_CURRENT_BINARY_DIR}/shaders/composite.comp.spv"
+  DEPENDS shaders/composite.comp shaders/sky.glsl VERBATIM)
 foreach(mode single multi)
   set(spv "${CMAKE_CURRENT_BINARY_DIR}/shaders/dda_entities_${mode}.spv")
   set(defines -DDDA_ENTITIES)
@@ -106,7 +110,7 @@ foreach(mode single multi)
   endif()
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O ${defines} "${DDA_SHADER_SRC}" -o "${spv}"
-    DEPENDS "${DDA_SHADER_SRC}" shaders/display.glsl shaders/sample_group.glsl shaders/fluid.glsl VERBATIM)
+    DEPENDS "${DDA_SHADER_SRC}" shaders/sky.glsl shaders/display.glsl shaders/sample_group.glsl shaders/fluid.glsl VERBATIM)
   list(APPEND DDA_ENTITY_SPV "${spv}")
 endforeach()
 foreach(stage entity_instanced.vert entity_instanced.frag entity_seed.vert entity_seed.frag entity_bvh.frag)
@@ -137,7 +141,7 @@ function(add_display_query_shader name source)
   add_custom_command(OUTPUT "${spv}"
     COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O -DDISPLAY_QUERY ${ARGN}
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${source}" -o "${spv}"
-    DEPENDS shaders/${source} shaders/display.glsl shaders/sample_group.glsl shaders/fluid.glsl
+    DEPENDS shaders/${source} shaders/sky.glsl shaders/display.glsl shaders/sample_group.glsl shaders/fluid.glsl
             shaders/path_query.glsl shaders/path_output.glsl shaders/path_sobol.glsl shaders/path_mis.glsl VERBATIM)
   set(DDA_ENTITY_SPV ${DDA_ENTITY_SPV} "${spv}" PARENT_SCOPE)
 endfunction()
@@ -267,7 +271,7 @@ if(DDA_BUILD_VIEWER)
     endif()
     add_custom_command(OUTPUT "${spv}"
       COMMAND "${DDA_GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O ${defines} "${DDA_SHADER_SRC}" -o "${spv}"
-      DEPENDS "${DDA_SHADER_SRC}" shaders/display.glsl shaders/sample_group.glsl shaders/dda_profile.glsl shaders/dda_fields.inc shaders/fluid.glsl
+      DEPENDS "${DDA_SHADER_SRC}" shaders/sky.glsl shaders/display.glsl shaders/sample_group.glsl shaders/dda_profile.glsl shaders/dda_fields.inc shaders/fluid.glsl
       VERBATIM)
     list(APPEND profile_spv "${spv}")
   endforeach()

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "tuff_render/api.hpp"
+#include "orbit_bench.hpp"
 
 namespace {
 
@@ -35,6 +36,8 @@ void printUsage() {
             << "Usage:\n"
             << "  tuff_dda_render <file.litematic|.schem|.nbt> -o <out.png> [options]\n"
             << "  tuff_dda_render <file.litematic|.schem|.nbt> --4corners <prefix> [options]\n\n"
+            << "  --bench-orbit <new.json>      GPU orbit benchmark, fixed 1920x1080, 1 spp, 201 frames\n"
+            << "  --bench-next <file> <json>    Switch projections in the same process (repeatable)\n"
             << "Options:\n"
             << "  -o, --out <out.png>           Single PNG output path\n"
             << "  --4corners <prefix>           Render 4 bird's-eye corners (_NE/_NW/_SW/_SE.png)\n"
@@ -95,7 +98,8 @@ bool parseSlice(const std::string& s, int32_t& outMin, int32_t& outMax) {
   }
 }
 
-bool parseArgs(tuff::render::RenderOptions& opts, bool& showHelp, std::string& err) {
+bool parseArgs(tuff::render::RenderOptions& opts, std::filesystem::path& orbit,
+               viewer::OrbitQueue& switches, bool& showHelp, std::string& err) {
   int wargc = 0;
   LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
   if (!wargv) {
@@ -120,6 +124,18 @@ bool parseArgs(tuff::render::RenderOptions& opts, bool& showHelp, std::string& e
       showHelp = true;
       freeArgs();
       return true;
+    } else if (arg == "--bench-orbit") {
+      std::wstring v;
+      if (!nextWide(v) || v.empty()) { freeArgs(); return false; }
+      orbit=v;
+    } else if (arg == "--bench-next") {
+      std::wstring file, result;
+      if (!nextWide(file) || !nextWide(result)) { freeArgs(); return false; }
+      if (orbit.empty() || file.empty() || result.empty()) {
+        err = "--bench-next requires --bench-orbit, an input and a new JSON output";
+        freeArgs(); return false;
+      }
+      switches.emplace_back(file,result);
     } else if (arg == "-o" || arg == "--out" || arg == "--snapshot") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -281,7 +297,7 @@ bool parseArgs(tuff::render::RenderOptions& opts, bool& showHelp, std::string& e
     showHelp = true;
     return true;
   }
-  if (opts.outputPath.empty() && opts.fourCornersPrefix.empty()) {
+  if (orbit.empty() && opts.outputPath.empty() && opts.fourCornersPrefix.empty()) {
     opts.outputPath = opts.schematicPath;
     opts.outputPath.replace_extension(L".png");
   }
@@ -294,9 +310,11 @@ int main() {
   SetConsoleOutputCP(CP_UTF8);
   tuff::render::RenderOptions opts{};
   opts.rasterDisplays = false;
+  std::filesystem::path orbit;
+  viewer::OrbitQueue switches;
   bool showHelp = false;
   std::string err;
-  if (!parseArgs(opts, showHelp, err)) {
+  if (!parseArgs(opts, orbit, switches, showHelp, err)) {
     std::cerr << "[dda_render] Error: " << err << "\n";
     printUsage();
     return 1;
@@ -306,6 +324,18 @@ int main() {
     return 0;
   }
 
+  if (!orbit.empty()) {
+    try {
+      std::unique_ptr<tuff::render::Renderer> current;
+      viewer::benchOrbit(opts,orbit,current);
+      for (const auto& [file,result] : switches) {
+        opts.schematicPath = file;
+        viewer::benchOrbit(opts,result,current);
+      }
+      return 0;
+    }
+    catch (const std::exception& e) { std::cerr<<e.what()<<std::endl; return 1; }
+  }
   tuff::render::RenderResult res{};
   if (!tuff::render::renderSchematic(opts, res, err)) {
     std::cerr << "[dda_render] Failed: " << err << "\n";

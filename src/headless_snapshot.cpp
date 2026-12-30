@@ -1,4 +1,6 @@
 #include <bit>
+#include <map>
+#include <mutex>
 #include "headless_snapshot.hpp"
 #include "dda_renderer/api.hpp"
 #include "render_timer.hpp"
@@ -260,7 +262,7 @@ struct FrameTargets {
   VkDevice device;
   VmaAllocator allocator;
   uint32_t width, height;
-  AllocatedBuffer outPixelBuffer, readbackBuffer, entityDepthBuffer, profileBuffer;
+  AllocatedBuffer presentationBuffer, thumbnailBuffer, outPixelBuffer, readbackBuffer, entityDepthBuffer, profileBuffer;
   AllocatedImage entityColorMsaa, entityDepthMsaa, entityResolveImg, glassDepthStencil;
 
   FrameTargets(VkDevice dev, VmaAllocator alloc, uint32_t w, uint32_t h)
@@ -272,28 +274,21 @@ struct FrameTargets {
       if (image->view) vkDestroyImageView(device, image->view, nullptr);
       if (image->image) vmaDestroyImage(allocator, image->image, image->allocation);
     }
-    for (auto* buf : {&outPixelBuffer, &readbackBuffer, &entityDepthBuffer, &profileBuffer})
+    for (auto* buf : {&presentationBuffer, &thumbnailBuffer, &outPixelBuffer, &readbackBuffer, &entityDepthBuffer, &profileBuffer})
       if (buf->buffer) vmaDestroyBuffer(allocator, buf->buffer, buf->allocation);
   }
 };
 
-struct HeadlessCtx {
-  VkPhysicalDeviceLimits limits{};
+#include "render_device.inl"
+
+struct HeadlessCtx : DeviceHandles {
+  std::shared_ptr<RenderDevice> runtime;
   std::unique_ptr<FrameTargets> frame;
-  VkInstance instance = VK_NULL_HANDLE;
-  VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
-  VkDevice device = VK_NULL_HANDLE;
-  VkQueue queue = VK_NULL_HANDLE;
-  uint32_t queueFamily = 0;
-  float timestampPeriodNs = 1.0f;
-  uint64_t timestampMask = ~uint64_t(0);
   bool stageTimestamps = false;
-  bool profileStages = false, shaderClock = false, executableStats = false;
   VkPipeline detailDda[3]{}; // single, multisample and counter variants, built on demand
   VkPipeline profilePipeline = VK_NULL_HANDLE, singlePipeline = VK_NULL_HANDLE;
   VkPipeline rayProbes[2]{};
-  VkPipeline bouncePipeline = VK_NULL_HANDLE, denoisePipeline = VK_NULL_HANDLE;
-  bool supportsPaths = false;
+  VkPipeline compositePipeline = VK_NULL_HANDLE, bouncePipeline = VK_NULL_HANDLE, denoisePipeline = VK_NULL_HANDLE;
   uint32_t displayBasePlusOne = 0;
   bool skipEmpty = false;
   EmissivePalette lightPalette{};
@@ -304,7 +299,6 @@ struct HeadlessCtx {
   float lightInfo[4]{};
   uint32_t pathCapacity = 0;
   std::filesystem::path bounceShader;
-  VmaAllocator allocator = VK_NULL_HANDLE;
 
   VkCommandPool cmdPool = VK_NULL_HANDLE;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -332,10 +326,9 @@ struct HeadlessCtx {
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkDescriptorPool descPool = VK_NULL_HANDLE;
-  VkDescriptorSet descSet = VK_NULL_HANDLE;
+  VkDescriptorSet compositeSet = VK_NULL_HANDLE, descSet = VK_NULL_HANDLE;
 
   // Instanced Entity Graphics Pass resources (allocated only when entities exist in DDA mode)
-  bool sampleShading=false;
   uint32_t entityBvhInstances=0;
   bool entityHardwareRT=false;
   AllocatedBuffer entityTreeBuffer;
@@ -361,17 +354,15 @@ struct HeadlessCtx {
   EntityRenderScene details;
   uint32_t rasterSamples = 1;
   std::vector<uint8_t> straightRgba;
-  bool hasMultiDrawIndirect = false;
-  uint32_t maxDraws = 1;
 
   #include "rt_acceleration.inl"
 
-  PipelineStore pipelines;
+  std::string vkResultStr(VkResult status) const {
+    if (status==VK_ERROR_DEVICE_LOST && runtime) runtime->retired = true;
+    return tuff::vkc::vkResultStr(status);
+  }
 
   ~HeadlessCtx() {
-    if (device != VK_NULL_HANDLE) {
-      vkDeviceWaitIdle(device);
-    }
     auto destroyBuf = [&](AllocatedBuffer& b) {
       if (b.buffer != VK_NULL_HANDLE && allocator != VK_NULL_HANDLE) {
         vmaDestroyBuffer(allocator, b.buffer, b.allocation);
@@ -390,30 +381,15 @@ struct HeadlessCtx {
 
     if (device != VK_NULL_HANDLE) {
       if (entityDescPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, entityDescPool, nullptr);
-      for (auto pipeline : {glassSeed, glassBackground, glassDraw, glassSeal})
-        if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
-      if (entityBlendPipeline) vkDestroyPipeline(device, entityBlendPipeline, nullptr);
-      if (entityRayOpaque) vkDestroyPipeline(device,entityRayOpaque,nullptr);
-      if (entityRayAlpha) vkDestroyPipeline(device,entityRayAlpha,nullptr);
-      if (entityDrawPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entityDrawPipeline, nullptr);
       if (entityDrawPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, entityDrawPipelineLayout, nullptr);
       if (entityDrawSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, entityDrawSetLayout, nullptr);
-      if (entitySeedPipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, entitySeedPipeline, nullptr);
       if (entitySeedPipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, entitySeedPipelineLayout, nullptr);
       if (entitySeedSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, entitySeedSetLayout, nullptr);
       if (entityTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, entityTexSampler, nullptr);
       if (descPool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, descPool, nullptr);
-      for (auto handle : detailDda) if (handle) vkDestroyPipeline(device,handle,nullptr);
-      if (singlePipeline) vkDestroyPipeline(device,singlePipeline,nullptr);
-      if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
-      if (profilePipeline) vkDestroyPipeline(device, profilePipeline, nullptr);
-      if (denoisePipeline) vkDestroyPipeline(device, denoisePipeline, nullptr);
-      for (auto p : rayProbes) if (p) vkDestroyPipeline(device,p,nullptr);
       releaseStructures(displayAcceleration);
       releaseStructures(entityAcceleration);
       releaseAcceleration();
-      if(rtPipeline) vkDestroyPipeline(device,rtPipeline,nullptr);
-      if (bouncePipeline) vkDestroyPipeline(device, bouncePipeline, nullptr);
       if (pipelineLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
       if (setLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
       if (blockTexSampler != VK_NULL_HANDLE) vkDestroySampler(device, blockTexSampler, nullptr);
@@ -443,17 +419,6 @@ struct HeadlessCtx {
     destroyBuf(raymarchGridBuffer);
     destroyBuf(raymarchBoxBuffer);
     destroyBuf(blockInfoBuffer);
-
-    if (allocator != VK_NULL_HANDLE) {
-      vmaDestroyAllocator(allocator);
-    }
-    if (device != VK_NULL_HANDLE) {
-      pipelines.close(device);
-      vkDestroyDevice(device, nullptr);
-    }
-    if (instance != VK_NULL_HANDLE) {
-      vkDestroyInstance(instance, nullptr);
-    }
   }
 
   bool createBuffer(VkDeviceSize size,
@@ -510,7 +475,10 @@ struct HeadlessCtx {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    res = vkQueueSubmit(queue, 1, &si, fence);
+    {
+      std::lock_guard lock(runtime->queueMutex);
+      res = vkQueueSubmit(queue, 1, &si, fence);
+    }
     if (res != VK_SUCCESS) {
       error = "vkQueueSubmit failed: " + vkResultStr(res);
       return false;
@@ -521,6 +489,9 @@ struct HeadlessCtx {
       res = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
     } while (res == VK_TIMEOUT);
     if (res != VK_SUCCESS) {
+      // Even an allocation failure while waiting must not race staging cleanup.
+      std::lock_guard lock(runtime->queueMutex);
+      vkQueueWaitIdle(queue);
       error = "vkWaitForFences failed: " + vkResultStr(res);
       return false;
     }
@@ -676,273 +647,12 @@ struct HeadlessCtx {
     return true;
   }
 
-  bool initComputeDevice(std::string& outGpuName, std::string& error, bool graphics) {
-    VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    appInfo.pApplicationName = "TuffMC Headless Snapshot";
-    appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.pEngineName = "TuffVK";
-    appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_3;
-
-    std::vector<const char*> layers;
-    bool wantValidation = false;
-#if !defined(NDEBUG)
-    wantValidation = true;
-#endif
-    {
-      char envBuf[8]{};
-      const DWORD envLen = GetEnvironmentVariableA("TUFF_VK_VALIDATION", envBuf, static_cast<DWORD>(sizeof(envBuf)));
-      if (envLen == 1 && envBuf[0] == '1') {
-        wantValidation = true;
-      }
-    }
-    if (wantValidation) {
-      uint32_t layerCount = 0;
-      vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
-      std::vector<VkLayerProperties> avail(layerCount);
-      vkEnumerateInstanceLayerProperties(&layerCount, avail.data());
-      for (const auto& lp : avail) {
-        if (std::strcmp(lp.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
-          layers.push_back("VK_LAYER_KHRONOS_validation");
-          break;
-        }
-      }
-    }
-
-    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-    ici.pApplicationInfo = &appInfo;
-    ici.enabledExtensionCount = 0;
-    ici.ppEnabledExtensionNames = nullptr;
-    ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
-    ici.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
-
-    VkResult res = vkCreateInstance(&ici, nullptr, &instance);
-    if (res != VK_SUCCESS) {
-      error = "vkCreateInstance(headless) failed: " + vkResultStr(res);
-      return false;
-    }
-
-    uint32_t devCount = 0;
-    vkEnumeratePhysicalDevices(instance, &devCount, nullptr);
-    if (devCount == 0) {
-      error = "No Vulkan physical devices found.";
-      return false;
-    }
-    std::vector<VkPhysicalDevice> devices(devCount);
-    vkEnumeratePhysicalDevices(instance, &devCount, devices.data());
-
-    struct Candidate {
-      VkPhysicalDevice pd = VK_NULL_HANDLE;
-      uint32_t validBits = 0;
-      uint32_t qFamily = 0;
-      int64_t score = -1;
-      bool hasAniso = false;
-      float maxAniso = 1.0f;
-      VkPhysicalDeviceProperties props{};
-    } best{};
-
-    for (VkPhysicalDevice pd : devices) {
-      VkPhysicalDeviceProperties props{};
-      vkGetPhysicalDeviceProperties(pd, &props);
-      if (props.apiVersion < VK_API_VERSION_1_3) {
-        continue;
-      }
-
-      VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-      VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-      f2.pNext = &f13;
-      vkGetPhysicalDeviceFeatures2(pd, &f2);
-      if (!f13.synchronization2 || (graphics && !f13.dynamicRendering)) {
-        continue;
-      }
-
-      uint32_t qfCount = 0;
-      vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCount, nullptr);
-      std::vector<VkQueueFamilyProperties> qfs(qfCount);
-      vkGetPhysicalDeviceQueueFamilyProperties(pd, &qfCount, qfs.data());
-
-      bool foundQueue = false;
-      uint32_t chosenQf = 0;
-      for (uint32_t i = 0; i < qfCount; ++i) {
-        if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 && qfs[i].timestampValidBits > 0 &&
-            (!graphics || (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))) {
-          chosenQf = i;
-          foundQueue = true;
-          break;
-        }
-      }
-      if (!foundQueue) {
-        continue;
-      }
-
-      VkPhysicalDeviceMemoryProperties memProps{};
-      vkGetPhysicalDeviceMemoryProperties(pd, &memProps);
-      uint64_t vramBytes = 0;
-      for (uint32_t h = 0; h < memProps.memoryHeapCount; ++h) {
-        if ((memProps.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
-          vramBytes += memProps.memoryHeaps[h].size;
-        }
-      }
-
-      int64_t score = static_cast<int64_t>(vramBytes >> 20);
-      if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-        score += 1'000'000;
-      } else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-        score += 10'000;
-      }
-
-      if (score > best.score) {
-        best.pd = pd;
-        best.qFamily = chosenQf;
-        best.validBits = qfs[chosenQf].timestampValidBits;
-        best.score = score;
-        best.hasAniso = (f2.features.samplerAnisotropy == VK_TRUE);
-        best.maxAniso = best.hasAniso ? std::min(16.0f, props.limits.maxSamplerAnisotropy) : 1.0f;
-        best.props = props;
-      }
-    }
-
-    if (best.pd == VK_NULL_HANDLE) {
-      error = "No Vulkan 1.3 compute-capable physical device found.";
-      return false;
-    }
-
-    supportsPaths = best.props.limits.maxPerStageDescriptorStorageBuffers >= 15 &&
-                    best.props.limits.maxDescriptorSetStorageBuffers >= 15;
-    limits = best.props.limits;
-    physicalDevice = best.pd;
-    queueFamily = best.qFamily;
-    timestampPeriodNs = best.props.limits.timestampPeriod;
-    timestampMask = ~uint64_t(0) >> (64u - best.validBits);
-    outGpuName = best.props.deviceName;
-
-    VkPhysicalDeviceVulkan13Features enable13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    enable13.synchronization2 = VK_TRUE;
-    enable13.dynamicRendering = graphics;
-    VkPhysicalDeviceFeatures supported{};
-    vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
-    hasMultiDrawIndirect = graphics && supported.multiDrawIndirect && supported.drawIndirectFirstInstance;
-    maxDraws = std::max(1u, best.props.limits.maxDrawIndirectCount);
-
-    VkPhysicalDeviceFeatures enable10{};
-    sampleShading=graphics && supported.sampleRateShading;
-    enable10.sampleRateShading=sampleShading;
-    enable10.multiDrawIndirect = hasMultiDrawIndirect;
-    enable10.drawIndirectFirstInstance = hasMultiDrawIndirect;
-    enable10.samplerAnisotropy = best.hasAniso ? VK_TRUE : VK_FALSE;
-
-    VkPhysicalDeviceFeatures2 featChain{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    featChain.features = enable10;
-    featChain.pNext = &enable13;
-
-    const float queuePrio = 1.0f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qci.queueFamilyIndex = queueFamily;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &queuePrio;
-
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.pNext = &featChain;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
-
-    const char* clockName = VK_KHR_SHADER_CLOCK_EXTENSION_NAME;
-    const char* statName = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
-    const char* enabledNames[5]{};
-    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR execFeatures{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
-    VkPhysicalDeviceShaderClockFeaturesKHR clocks{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
-    if (profileStages) {
-      uint32_t count = 0;
-      vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr);
-      std::vector<VkExtensionProperties> extensions(count);
-      if (vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, extensions.data()) != VK_SUCCESS)
-        extensions.clear();
-      auto available = [&](const char* name) {
-        return std::any_of(extensions.begin(), extensions.end(), [&](const auto& e) {
-          return std::strcmp(e.extensionName,name) == 0;
-        });
-      };
-      if (available(clockName)) {
-        VkPhysicalDeviceFeatures2 supportedClocks{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        supportedClocks.pNext = &clocks;
-        vkGetPhysicalDeviceFeatures2(physicalDevice, &supportedClocks);
-        if (clocks.shaderSubgroupClock) {
-          shaderClock = true;
-          clocks.shaderDeviceClock = VK_FALSE;
-          enable13.pNext = &clocks;
-          enabledNames[dci.enabledExtensionCount++] = clockName;
-        }
-      }
-      // Collect driver compilation statistics only in a separate diagnostic run.
-      char flag[2]{};
-      if (GetEnvironmentVariableA("TUFF_DDA_STATS",flag,sizeof(flag))==1 && flag[0]=='1' && available(statName)) {
-        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        features.pNext = &execFeatures;
-        vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
-        if (execFeatures.pipelineExecutableInfo) {
-          executableStats = true;
-          execFeatures.pNext = enable13.pNext;
-          enable13.pNext = &execFeatures;
-          enabledNames[dci.enabledExtensionCount++] = statName;
-        }
-      }
-      dci.ppEnabledExtensionNames = enabledNames;
-    }
-
-    VkPhysicalDeviceBufferDeviceAddressFeatures bda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
-    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
-    VkPhysicalDeviceRayQueryFeaturesKHR query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
-    const char* rtNames[]={VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,VK_KHR_RAY_QUERY_EXTENSION_NAME,
-                           VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
-    uint32_t extCount=0;
-    vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&extCount,nullptr);
-    std::vector<VkExtensionProperties> exts(extCount);
-    bool available=vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&extCount,exts.data())==VK_SUCCESS;
-    for (const char* ext : rtNames)
-      available &= std::any_of(exts.begin(),exts.end(),[&](const auto& e){return std::strcmp(e.extensionName,ext)==0;});
-    if (available && supportsPaths && best.props.limits.maxPerStageDescriptorStorageBuffers>=16 &&
-        best.props.limits.maxDescriptorSetStorageBuffers>=16) {
-      VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-      f.pNext=&bda; bda.pNext=&accel; accel.pNext=&query;
-      vkGetPhysicalDeviceFeatures2(physicalDevice,&f);
-      if (bda.bufferDeviceAddress && accel.accelerationStructure && query.rayQuery) {
-        bda={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
-        accel={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
-        bda.bufferDeviceAddress=accel.accelerationStructure=VK_TRUE;
-        bda.pNext=&accel; accel.pNext=&query;
-        query.pNext=enable13.pNext; enable13.pNext=&bda;
-        for (auto ext : rtNames) enabledNames[dci.enabledExtensionCount++]=ext;
-        dci.ppEnabledExtensionNames=enabledNames;
-        supportsRayQuery=true;
-      }
-    }
-    res = vkCreateDevice(physicalDevice, &dci, nullptr, &device);
-    if (res!=VK_SUCCESS && supportsRayQuery) {
-      supportsRayQuery=false;
-      enable13.pNext=query.pNext;
-      dci.enabledExtensionCount-=3;
-      res=vkCreateDevice(physicalDevice,&dci,nullptr,&device);
-    }
-    if (res != VK_SUCCESS) {
-      error = "vkCreateDevice(headless) failed: " + vkResultStr(res);
-      return false;
-    }
-    pipelines.open(device, best.props);
-    vkGetDeviceQueue(device, queueFamily, 0, &queue);
-
-    VmaAllocatorCreateInfo vmaCi{};
-    vmaCi.vulkanApiVersion = VK_API_VERSION_1_3;
-    vmaCi.physicalDevice = physicalDevice;
-    if (supportsRayQuery) vmaCi.flags|=VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-    vmaCi.device = device;
-    vmaCi.instance = instance;
-    res = vmaCreateAllocator(&vmaCi, &allocator);
-    if (res != VK_SUCCESS) {
-      error = "vmaCreateAllocator(headless) failed: " + vkResultStr(res);
-      return false;
-    }
-
+  bool initComputeDevice(std::string& outGpuName, std::string& error) {
+    runtime = RenderDevice::acquire(profileStages,error);
+    if (!runtime) return false;
+    static_cast<DeviceHandles&>(*this) = *runtime;
+    outGpuName = runtime->outGpuName;
+    VkResult res;
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.queueFamilyIndex = queueFamily;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1270,11 +980,8 @@ struct HeadlessCtx {
       return false;
     }
 
-    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = code.size() * sizeof(uint32_t);
-    smci.pCode = code.data();
-    VkShaderModule mod = VK_NULL_HANDLE;
-    VkResult res = vkCreateShaderModule(device, &smci, nullptr, &mod);
+    VkShaderModule mod{};
+    VkResult res = runtime->module(std::move(code),mod);
     if (res != VK_SUCCESS) {
       error = "vkCreateShaderModule failed: " + vkResultStr(res);
       return false;
@@ -1288,8 +995,11 @@ struct HeadlessCtx {
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
     cpci.layout = pipelineLayout;
-    res = vkCreateComputePipelines(device, pipelines.forBuild(), 1, &cpci, nullptr, &result);
-    vkDestroyShaderModule(device, mod, nullptr);
+    // The compute layout only varies by device capabilities and binding 22.
+    res = runtime->obtain({RenderDevice::Pass::Compute,mod,{},0,0,!displayAcceleration.empty()},
+                          result,[&](VkPipelineCache cache,VkPipeline* dst) {
+      return vkCreateComputePipelines(device,cache,1,&cpci,nullptr,dst);
+    });
     if (res != VK_SUCCESS) {
       error = "vkCreateComputePipelines failed: " + vkResultStr(res);
       return false;
@@ -1324,7 +1034,7 @@ struct HeadlessCtx {
   }
 
   bool bindComputeBuffers(uint32_t bindingCount, std::string& error) {
-    const VkDescriptorPoolSize poolSizes[5] = {
+    VkDescriptorPoolSize poolSizes[5] = {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindingCount - (supportsRayQuery ? 4u : 3u)},
@@ -1332,7 +1042,9 @@ struct HeadlessCtx {
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, displayAcceleration.empty() ? 1u : 2u},
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
+    // Reuse the compute layout without increasing per-stage descriptor limits.
+    for (auto& size : poolSizes) size.descriptorCount *= 2;
+    dpci.maxSets = 2;
     dpci.poolSizeCount = supportsRayQuery ? 5u : 4u;
     dpci.pPoolSizes = poolSizes;
     VkResult res = vkCreateDescriptorPool(device, &dpci, nullptr, &descPool);
@@ -1346,6 +1058,7 @@ struct HeadlessCtx {
     dsai.descriptorSetCount = 1;
     dsai.pSetLayouts = &setLayout;
     res = vkAllocateDescriptorSets(device, &dsai, &descSet);
+    if (res == VK_SUCCESS) res = vkAllocateDescriptorSets(device, &dsai, &compositeSet);
     if (res != VK_SUCCESS) {
       error = "vkAllocateDescriptorSets failed: " + vkResultStr(res);
       return false;
@@ -1480,6 +1193,25 @@ struct HeadlessCtx {
     frame.swap(next);
     if (entitySeedSet) bindEntityDescriptors();
     if (descSet) bindComputeDescriptors();
+    return true;
+  }
+
+  bool preparePresentation(std::string& error) {
+    if (!compositePipeline && !buildComputeShader(bounceShader.parent_path() / "composite.comp.spv",
+                                                   compositePipeline, error)) return false;
+    auto& dst = frame->presentationBuffer;
+    if (dst.buffer) return true;
+    if (!createBuffer(frame->outPixelBuffer.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, dst, error)) return false;
+    VkDescriptorBufferInfo uniforms{uniformBuffer.buffer,0,uniformBuffer.size};
+    VkDescriptorBufferInfo src{frame->outPixelBuffer.buffer,0,frame->outPixelBuffer.size};
+    VkDescriptorBufferInfo output{dst.buffer,0,dst.size};
+    const VkWriteDescriptorSet writes[] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,compositeSet,0,0,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,nullptr,&uniforms},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,compositeSet,9,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&src},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,compositeSet,10,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&output}};
+    vkUpdateDescriptorSets(device,3,writes,0,nullptr);
     return true;
   }
 
@@ -1785,13 +1517,21 @@ struct HeadlessCtx {
     if (!allocateFrame(width, height, true, error)) return false;
 
     // 4. Create Descriptor Set Layouts, Pipeline Layouts, and Vulkan 1.3 Dynamic Rendering Pipelines
+    // Pass identifies the fixed blend/depth state, vertex layout and ray
+    // specialization. Dimensions are dynamic, descriptors stay scene-local.
+    using Pass = RenderDevice::Pass;
+    auto graphicsPipeline = [&](Pass pass, const VkGraphicsPipelineCreateInfo& info, VkPipeline& dst) {
+      RenderDevice::Key key{pass,info.pStages[0].module,
+          info.stageCount>1 ? info.pStages[1].module : VK_NULL_HANDLE,
+          rasterSamples,stencilLayers,!entityAcceleration.empty()};
+      return runtime->obtain(key,dst,[&](VkPipelineCache cache,VkPipeline* handle) {
+        return vkCreateGraphicsPipelines(device,cache,1,&info,nullptr,handle);
+      });
+    };
     auto loadShaderMod = [&](const char* spvName, VkShaderModule& outMod) -> bool {
       std::vector<uint32_t> words;
       if (!readSpirvWords(shaderDir / spvName, words, error)) return false;
-      VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-      smci.codeSize = words.size() * sizeof(uint32_t);
-      smci.pCode = words.data();
-      const VkResult res = vkCreateShaderModule(device, &smci, nullptr, &outMod);
+      const VkResult res = runtime->module(std::move(words),outMod);
       if (res != VK_SUCCESS) {
         error = std::string("vkCreateShaderModule(") + spvName + ") failed: " + vkResultStr(res);
         return false;
@@ -1833,8 +1573,6 @@ struct HeadlessCtx {
       }
       VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
       if (!loadShaderMod("entity_seed.vert.spv", vs) || !loadShaderMod("entity_seed.frag.spv", fs)) {
-        if (vs) vkDestroyShaderModule(device, vs, nullptr);
-        if (fs) vkDestroyShaderModule(device, fs, nullptr);
         return false;
       }
       VkPipelineShaderStageCreateInfo stages[2]{};
@@ -1888,16 +1626,16 @@ struct HeadlessCtx {
       gpci.pColorBlendState = &cb;
       gpci.pDynamicState = &dyn;
       gpci.layout = entitySeedPipelineLayout;
-      const VkResult res = vkCreateGraphicsPipelines(device, pipelines.forBuild(), 1, &gpci, nullptr, &entitySeedPipeline);
+      const VkResult res = graphicsPipeline(Pass::Seed,gpci,entitySeedPipeline);
       if (res==VK_SUCCESS && stencilLayers) {
         // Seed only the opaque depth. Blend the saved background exactly once, last.
         rci.depthAttachmentFormat=rci.stencilAttachmentFormat=VK_FORMAT_D32_SFLOAT_S8_UINT;
         cbAtt.colorWriteMask=0;
-        if (vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassSeed)!=VK_SUCCESS)
+        if (graphicsPipeline(Pass::GlassSeed,gpci,glassSeed)!=VK_SUCCESS)
           stencilLayers=0;
         ds.depthTestEnable=ds.depthWriteEnable=VK_FALSE;
         behind(cbAtt);
-        if (stencilLayers && vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassBackground)!=VK_SUCCESS)
+        if (stencilLayers && graphicsPipeline(Pass::Background,gpci,glassBackground)!=VK_SUCCESS)
           stencilLayers=0;
         // Stamp only saturated samples at the near plane for hierarchical depth rejection.
         gpci.stageCount=1; // no fragment shader or colour writes
@@ -1907,11 +1645,9 @@ struct HeadlessCtx {
         ds.front={VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,
                   VK_COMPARE_OP_EQUAL,0xff,0,stencilLayers};
         ds.back=ds.front;
-        if (stencilLayers && vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassSeal)!=VK_SUCCESS)
+        if (stencilLayers && graphicsPipeline(Pass::Seal,gpci,glassSeal)!=VK_SUCCESS)
           glassSeal=VK_NULL_HANDLE;
       }
-      vkDestroyShaderModule(device, vs, nullptr);
-      vkDestroyShaderModule(device, fs, nullptr);
       if (res != VK_SUCCESS) {
         error = "vkCreateGraphicsPipelines(entitySeed) failed: " + vkResultStr(res);
         return false;
@@ -1949,8 +1685,6 @@ struct HeadlessCtx {
       }
       VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
       if (!loadShaderMod("entity_instanced.vert.spv", vs) || !loadShaderMod("entity_instanced.frag.spv", fs)) {
-        if (vs) vkDestroyShaderModule(device, vs, nullptr);
-        if (fs) vkDestroyShaderModule(device, fs, nullptr);
         return false;
       }
       VkPipelineShaderStageCreateInfo stages[2]{};
@@ -2018,7 +1752,7 @@ struct HeadlessCtx {
       gpci.pColorBlendState = &cb;
       gpci.pDynamicState = &dyn;
       gpci.layout = entityDrawPipelineLayout;
-      VkResult res = vkCreateGraphicsPipelines(device, pipelines.forBuild(), 1, &gpci, nullptr, &entityDrawPipeline);
+      VkResult res = graphicsPipeline(Pass::Draw,gpci,entityDrawPipeline);
       if (res==VK_SUCCESS && !scene.alphaParts.empty()) {
         // Reuse the exact vertex layout, texture sets and MSAA attachments.
         // Seeded depth rejects hidden layers, but glass never occludes glass.
@@ -2030,7 +1764,7 @@ struct HeadlessCtx {
         cbAtt.srcAlphaBlendFactor=VK_BLEND_FACTOR_ONE;
         cbAtt.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         cbAtt.alphaBlendOp=VK_BLEND_OP_ADD;
-        res=vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&entityBlendPipeline);
+        res=graphicsPipeline(Pass::Blend,gpci,entityBlendPipeline);
       }
       if (res==VK_SUCCESS && entityBvhInstances) {
         auto createRayPipelines=[&](const char* shader) {
@@ -2057,7 +1791,7 @@ struct HeadlessCtx {
             // Both ray pipelines output the same per-sample colour and reverse
             // depth as the mesh passes, including tiles and orthographic views.
             if (!scene.alphaParts.empty())
-              ok=vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&ray,nullptr,&entityRayAlpha)==VK_SUCCESS;
+              ok=graphicsPipeline(Pass::RayAlpha,ray,entityRayAlpha)==VK_SUCCESS;
             translucent=VK_FALSE;
             auto depth=ds;
             depth.depthWriteEnable=VK_TRUE;
@@ -2068,13 +1802,9 @@ struct HeadlessCtx {
             color.pAttachments=&opaque;
             ray.pColorBlendState=&color;
             if (ok && scene.entityBatchCount)
-              ok=vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&ray,nullptr,&entityRayOpaque)==VK_SUCCESS;
+              ok=graphicsPipeline(Pass::RayOpaque,ray,entityRayOpaque)==VK_SUCCESS;
           }
-          if (screen) vkDestroyShaderModule(device,screen,nullptr);
-          if (trace) vkDestroyShaderModule(device,trace,nullptr);
           if (!ok) {
-            if (entityRayAlpha) vkDestroyPipeline(device,entityRayAlpha,nullptr);
-            if (entityRayOpaque) vkDestroyPipeline(device,entityRayOpaque,nullptr);
             entityRayAlpha=entityRayOpaque=VK_NULL_HANDLE;
           }
           return ok;
@@ -2105,9 +1835,8 @@ struct HeadlessCtx {
                     VK_COMPARE_OP_GREATER,0xff,0xff,stencilLayers};
           ds.back=ds.front;
           behind(cbAtt);
-          if (vkCreateGraphicsPipelines(device,pipelines.forBuild(),1,&gpci,nullptr,&glassDraw)!=VK_SUCCESS)
+          if (graphicsPipeline(Pass::Glass,gpci,glassDraw)!=VK_SUCCESS)
             stencilLayers=0;
-          vkDestroyShaderModule(device,early,nullptr);
         } else {
           std::fprintf(stderr, "Using standard alpha blending: %s\n", error.c_str());
           error.clear();
@@ -2115,8 +1844,6 @@ struct HeadlessCtx {
         }
         if (stencilLayers) std::printf("[Raster] Early stencil cutoff: %u layers/sample\n",stencilLayers);
       }
-      vkDestroyShaderModule(device, vs, nullptr);
-      vkDestroyShaderModule(device, fs, nullptr);
       if (res != VK_SUCCESS) {
         error = "vkCreateGraphicsPipelines(entityDraw) failed: " + vkResultStr(res);
         return false;
@@ -2220,7 +1947,10 @@ struct GpuRaymarch::Impl : HeadlessCtx {
 
 GpuRaymarch::GpuRaymarch() = default;
 GpuRaymarch::~GpuRaymarch() = default;
-void GpuRaymarch::release() { impl_.reset(); }
+void GpuRaymarch::release() {
+  if (impl_ && impl_->runtime) impl_->runtime->retired = true;
+  impl_.reset();
+}
 
 bool GpuRaymarch::lightGridReady() const {
   return impl_ && impl_->lightGridReady;
@@ -2248,7 +1978,6 @@ bool GpuRaymarch::prepareRayTracing(std::string& error,bool hardware) {
 #ifndef TUFF_NO_OIDN
   if (!impl_->denoisePipeline && !impl_->buildComputeShader(impl_->bounceShader.parent_path() / "path_oidn_guides.comp.spv",
                                  impl_->denoisePipeline, error)) {
-    vkDestroyPipeline(impl_->device,pipeline,nullptr);
     return false;
   }
 #endif
@@ -2284,7 +2013,7 @@ bool GpuRaymarch::upload(
   }
   const bool graphics = details && !details->empty();
   progress.set(LoadProgress::Device);
-  if (!ctx.initComputeDevice(outStats.gpuName, outError, graphics)) {
+  if (!ctx.initComputeDevice(outStats.gpuName, outError)) {
     return false;
   }
   VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -2414,7 +2143,7 @@ bool GpuRaymarch::upload(
 
   // Publish the base pipelines while this window is still open. Later variants
   // (entity depth, path tracing) are captured on device teardown.
-  ctx.pipelines.flush(ctx.device);
+  ctx.runtime->flush();
   if (timings) timings->pipelinesMs=timer.lap();
   const auto uploadEnd = std::chrono::steady_clock::now();
   outStats.uploadMs = std::chrono::duration<double, std::milli>(uploadEnd - uploadStart).count();
@@ -2429,7 +2158,8 @@ bool GpuRaymarch::upload(
 
 bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,
                        HeadlessSnapshotStats& outStats, std::string& outError,
-                       const uint8_t** pixels) {
+                       const uint8_t** pixels, const HeadlessSnapshotConfig* presentation,
+                       std::vector<uint8_t>* capture) {
   if (!pixels || !impl_ || !impl_->pipeline || !cfg.width || !cfg.height) {
     outError = "Invalid render dimensions or uninitialized GPU scene.";
     return false;
@@ -2668,6 +2398,20 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
   // still uses its own guide depth followed by the seeded raster pass.
   const bool prepass = drawOpaque && !cfg.rayTracing;
   const bool postpass = drawAlpha || (drawOpaque && cfg.rayTracing);
+  const bool composite = presentation && transparent && !cfg.rayTracing;
+  if (composite && !ctx.preparePresentation(outError)) return false;
+  auto& thumb = ctx.frame->thumbnailBuffer;
+  bool captureFrame = composite && capture && capture->empty();
+  // A cancelled capture can leave the staging allocation from a smaller viewport.
+  if (captureFrame && thumb.buffer && thumb.size < pixelCount*4) {
+    vmaDestroyBuffer(ctx.allocator,thumb.buffer,thumb.allocation);
+    thumb = {};
+  }
+  if (captureFrame && !thumb.buffer) {
+    std::string ignored;
+    captureFrame = ctx.createBuffer(pixelCount*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, thumb, ignored);
+  }
   if (prepass) {
     auto& detail = ctx.detailDda[cfg.profileGroups ? 2 : clampedSsaa==1 ? 0 : 1];
     const auto* name = cfg.profileGroups ? (ctx.shaderClock ? "dda_clock_entities.spv" : "dda_counts_entities.spv")
@@ -3080,7 +2824,6 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
 #endif
     if (postpass) {
       if (!rasterize(true)) return false;
-      if (ctx.stageTimestamps) vkCmdWriteTimestamp(ctx.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx.queryPool,1);
       cmdImageBarrier(ctx.cmd, ctx.frame->entityResolveImg.image,
                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3091,14 +2834,46 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
       imgToBuf.imageSubresource.layerCount = 1;
       imgToBuf.imageExtent = {cfg.width, cfg.height, 1};
       vkCmdCopyImageToBuffer(ctx.cmd, ctx.frame->entityResolveImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             ctx.frame->readbackBuffer.buffer, 1, &imgToBuf);
-    } else {
-      if (ctx.stageTimestamps) vkCmdWriteTimestamp(ctx.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx.queryPool,1);
-      cmdBufferBarrier(ctx.cmd, ctx.frame->outPixelBuffer.buffer,
+                             composite ? ctx.frame->presentationBuffer.buffer : ctx.frame->readbackBuffer.buffer,
+                             1, &imgToBuf);
+    }
+    const VkBufferCopy copyRegion{0, 0, frameBytes};
+    auto source = ctx.frame->outPixelBuffer.buffer;
+    if (composite) {
+      auto target = ctx.frame->presentationBuffer.buffer;
+      const auto foreground = postpass ? target : source;
+      constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      constexpr auto transfer = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      cmdBufferBarrier(ctx.cmd, foreground,
+          postpass ? transfer : compute,
+          postpass ? VK_ACCESS_2_TRANSFER_WRITE_BIT : VK_ACCESS_2_SHADER_WRITE_BIT,
+          compute | (captureFrame ? transfer : 0),
+          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+          (captureFrame ? VK_ACCESS_2_TRANSFER_READ_BIT : 0));
+      if (captureFrame) {
+        vkCmdCopyBuffer(ctx.cmd,foreground,thumb.buffer,1,&copyRegion);
+        cmdBufferBarrier(ctx.cmd,thumb.buffer,transfer,VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
+        if (postpass) cmdBufferBarrier(ctx.cmd,target,transfer,VK_ACCESS_2_TRANSFER_READ_BIT,
+                                       compute,VK_ACCESS_2_SHADER_WRITE_BIT);
+      }
+      pc.flags = (presentation->overrideSky ? 64u : 0u) | (view.orthographic ? 8u : 0u);
+      pc.height = cfg.height;
+      pc.ssaa = presentation->backgroundRgba;
+      pc.pad0 = postpass;
+      vkCmdBindPipeline(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.compositePipeline);
+      vkCmdBindDescriptorSets(ctx.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.pipelineLayout,0,1,&ctx.compositeSet,0,nullptr);
+      vkCmdPushConstants(ctx.cmd,ctx.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+      vkCmdDispatch(ctx.cmd,groupsX,groupsY,1);
+      ++outStats.computeSubmits;
+      source = target;
+    }
+    if (ctx.stageTimestamps) vkCmdWriteTimestamp(ctx.cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,ctx.queryPool,1);
+    if (!postpass || composite) {
+      cmdBufferBarrier(ctx.cmd, source,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-      const VkBufferCopy copyRegion{0, 0, frameBytes};
-      vkCmdCopyBuffer(ctx.cmd, ctx.frame->outPixelBuffer.buffer, ctx.frame->readbackBuffer.buffer, 1, &copyRegion);
+      vkCmdCopyBuffer(ctx.cmd, source, ctx.frame->readbackBuffer.buffer, 1, &copyRegion);
     }
     cmdBufferBarrier(ctx.cmd, ctx.frame->readbackBuffer.buffer,
                      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -3118,16 +2893,28 @@ bool GpuRaymarch::draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& vi
     ctx.guidesValid = preview && denoise;
     *pixels = static_cast<const uint8_t*>(ctx.frame->readbackBuffer.info.pMappedData);
     // MSAA averages premultiplied colors. WIC and ImGui take straight RGBA.
-    if (postpass && transparent) {
-      auto& dst = ctx.straightRgba;
-      dst.assign(*pixels, *pixels + frameBytes);
+    auto straighten = [](std::vector<uint8_t>& dst) {
       for (size_t i = 0; i < dst.size(); i += 4) {
         const unsigned a = dst[i + 3];
         if (!a || a == 255) continue;
         for (size_t c=0; c<3; ++c)
           dst[i+c] = uint8_t(std::min(255u,(dst[i+c]*255u+a/2)/a));
       }
-      *pixels = dst.data();
+    };
+    if (captureFrame) {
+      vmaInvalidateAllocation(ctx.allocator, thumb.allocation, 0, frameBytes);
+      auto* data = static_cast<const uint8_t*>(thumb.info.pMappedData);
+      try {
+        capture->assign(data,data+frameBytes);
+        if (postpass) straighten(*capture);
+      } catch (const std::bad_alloc&) {} // Optional thumbnail.
+      vmaDestroyBuffer(ctx.allocator,thumb.buffer,thumb.allocation);
+      thumb = {};
+    }
+    if (!composite && postpass && transparent) {
+      ctx.straightRgba.assign(*pixels,*pixels+frameBytes);
+      straighten(ctx.straightRgba);
+      *pixels = ctx.straightRgba.data();
     }
     outStats.totalGpuRenderMs += gpuMs;
     return true;

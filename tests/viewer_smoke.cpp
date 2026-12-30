@@ -507,6 +507,11 @@ int wmain(int argc, wchar_t** argv) try {
     projection.fitVisible(cam,16./9,quality);
     const auto* shown=projection.draw(cam,640,360,false,quality);
     check(shown && !projection.firstFrame.empty(),"Missing first preview");
+    std::vector<uint8_t> reference(projection.firstFrame.size());
+    tuff::vkc::composeBackground(projection.cfg,cam.view(projection.bounds),
+                                 projection.firstFrame.data(),reference.data());
+    for (size_t i=0;i<reference.size();++i)
+      check(std::abs(int(reference[i])-int(shown[i]))<=1,"GPU background differs from captured foreground + CPU sky");
     bool clear=false,solid=false;
     for (size_t i=3;i<projection.firstFrame.size();i+=4) {
       check(shown[i]==255,"Uncomposited sky");
@@ -564,6 +569,32 @@ int wmain(int argc, wchar_t** argv) try {
     }
     std::printf("Size %dx%dx%d, triangles %llu, largest batch %llu, atlas layers %u\n",
       result.sizeX,result.sizeY,result.sizeZ,triangles,largest,parsed.assets.blockTextures.layerCount);
+    return 0;
+  }
+  if (argc > 4 && std::wstring_view(argv[3]) == L"--switch-scenes") {
+    ProjectionSession session;
+    Quality quality;
+    auto draw = [&]() {
+      Camera camera;
+      camera.fit(session.scene->bounds,16.0/9);
+      auto* pixels=session.scene->draw(camera,960,540,true,quality);
+      return std::vector<uint8_t>(pixels,pixels+960*540*4);
+    };
+    auto other=opts;
+    other.schematicPath=argv[4];
+    session.startLoad(opts);
+    session.finishLoad();
+    auto first=draw();
+    session.startLoad(other);
+    check(first==draw(),"Active scene changed during upload");
+    session.finishLoad();
+    auto second=draw();
+    check(first!=second,"Scene switch retained previous image");
+    session.startLoad(opts);
+    check(second==draw(),"Overlapping load changed second image");
+    session.finishLoad();
+    check(first==draw(),"Returning to the original scene changed pixels");
+    std::puts("PASS concurrent projection switch and pixel identity");
     return 0;
   }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--recover") {

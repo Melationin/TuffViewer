@@ -123,7 +123,9 @@ class GpuRaymarch {
               dda::RenderTimings* timings = nullptr);
   // Pass pixels for a complete frame. RGBA remains valid until the next draw.
   bool draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,
-            HeadlessSnapshotStats& stats, std::string& error, const uint8_t** pixels);
+            HeadlessSnapshotStats& stats, std::string& error, const uint8_t** pixels,
+            const HeadlessSnapshotConfig* presentation = nullptr,
+            std::vector<uint8_t>* capture = nullptr);
 
  private:
   struct Impl;

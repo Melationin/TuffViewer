@@ -1,5 +1,4 @@
 // Members of HeadlessCtx. Geometry inputs are discarded after the static build.
-bool supportsRayQuery=false;
 RaymarchWorldData rtWorld;
 std::vector<BlockRenderInfo> rtBlocks;
 std::vector<BakedQuadGpu> rtQuads;

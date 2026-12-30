@@ -90,6 +90,20 @@ def block_entity_fixtures():
         save("be_sign_" + label + ".nbt", position("size", (8, 5, 7)) +
              sequence("palette", [block("oak_sign", rotation="0", waterlogged="false") + end]) +
              sequence("blocks", signs) + sequence("entities", []))
+    # Both scenes have the same bounds and visible signs. Add off-camera
+    # boards to cross the CPU grid threshold without changing the image.
+    visible = signs + [position("pos", (3, 2, 4)) + tag(3, "state", number(1)) + end]
+    distant = [position("pos", (x, y, z)) + tag(3, "state", number(0)) + end
+               for x in range(16, 48) for y in range(8) for z in range(20)]
+    spaced = [position("pos", (16+2*x, 2*y, 2*z)) + tag(3, "state", number(0)) + end
+              for x in range(32) for y in range(8) for z in range(20)]
+    for name, extra, size in (("few", spaced[-1:], (80, 16, 40)),
+                              ("spaced", spaced, (80, 16, 40)),
+                              ("many", distant, (48, 8, 20))):
+        save("be_sign_" + name + ".nbt", position("size", size) +
+             sequence("palette", [block("oak_sign", rotation=r, waterlogged="false") + end
+                                  for r in ("0", "2")]) +
+             sequence("blocks", visible + extra) + sequence("entities", []))
     scene("empty")
     for facing in ("north", "south"):
         for name in ("chest", "trapped_chest"):
@@ -100,6 +114,8 @@ def block_entity_fixtures():
     scene("custom", cart=cart + display + tag(3, "DisplayOffset", number(1)))
     scene("raised", cart=cart + display + tag(3, "DisplayOffset", number(8)))
     scene("cart", cart=cart)
+    scene("glass_cart", cart=cart + compound("DisplayState", block("pink_stained_glass")) +
+          tag(3, "DisplayOffset", number(8)))
     pattern = sequence("patterns", [text("pattern", "minecraft:cross") + text("color", "white") + end])
     sherds = sequence("sherds", [string("minecraft:archer_pottery_sherd")] * 4, 8)
     for decorated in (False, True):
@@ -135,7 +151,88 @@ def occlusion_fixtures():
                  sequence("blocks", [position("pos", xyz) + tag(3, "state", number(i)) + end
                                      for xyz, i in points.items()]) + sequence("entities", [animal]))
 
+
+def display_fixtures():
+    def floats(key, *values):
+        return sequence(key, [pack(">f", v) for v in values], 5)
+
+    # T * Y(90) * S * X(180) covers [1.875,2] x [1,4] x [1,5].
+    compound_tr = compound("transformation", floats("translation", 2, 4, 5) +
+                           floats("left_rotation", 0, 0.5**0.5, 0, 0.5**0.5) +
+                           floats("scale", 4, 3, 0.125) + floats("right_rotation", 1, 0, 0, 0))
+    matrix = floats("transformation", 0, 0, -0.125, 2, 0, -3, 0, 4, -4, 0, 0, 5, 0, 0, 0, 1)
+
+    def display(transform, x=0, block="pink_stained_glass", z=0):
+        data = (text("id", "minecraft:block_display") + transform +
+                compound("block_state", text("Name", "minecraft:" + block)))
+        return sequence("pos", [pack(">d", v) for v in (x, 0, z)], 6) + compound("nbt", data) + end
+
+    # Different colours at each end, spanning more than one raster submission.
+    stack = [display(matrix, i/512, "pink_stained_glass" if i < 300 else "blue_stained_glass")
+             for i in range(600)]
+    # Two independent crossing subtrees. A wider sheet enclosing the
+    # thinner one changes which colour is nearest compared to centre order.
+    wide = floats("transformation", 0, 0, -0.5, 2, 0, -3, 0, 4, -4, 0, 0, 5, 0, 0, 0, 1)
+    pink, blue = "pink_stained_glass", "blue_stained_glass"
+    local = [display(matrix, -.25, blue), display(wide), display(wide, 1, blue), display(matrix, .75)]
+    reference = [display(matrix, i*.5, colour) for i, colour in enumerate((pink, blue, blue, pink))]
+    opposite = [display(matrix, i*.5, colour) for i, colour in enumerate((blue, pink, pink, blue))]
+    # The centre ray misses all but one pane in each disjoint group.
+    # The far group still contributes after the near one is exhausted.
+    thin = floats("transformation", 0, 0, -1/8192, 2, 0, -3, 0, 4, -4, 0, 0, 5, 0, 0, 0, 1)
+    groups = [display(thin, i/2048, pink if i < 4096 else blue, 0 if i in (20, 8171) else 3)
+              for i in range(8192)]
+    for name, entities in [("groups", groups), ("groups_opaque", groups + [display(matrix, -1, "stone")]),
+                           ("local", local), ("local_reference", reference), ("local_back", opposite),
+                           ("local_shuffled", [local[i] for i in (2, 0, 3, 1)]),
+                           ("stack", stack), ("stack_wall", stack),
+                           ("stack_hidden", stack + [display(matrix, -1, "stone")]),
+                           ("sparse", [display(matrix)] + [display(matrix, 1, z=3)] * 32),
+                           ("compound", [display(compound_tr)]), ("matrix", [display(matrix)]),
+                           ("pair", [display(matrix), display(matrix, 0.25)]),
+                           ("overlap", [display(matrix), display(matrix, 0.0625)]),
+                           ("wall", [display(matrix)]),
+                           ("colors", [display(matrix), display(matrix, 1, "blue_stained_glass")]),
+                           ("shifted", [display(matrix), display(matrix, 0.25, "blue_stained_glass", -1)]),
+                           ("aligned", [display(matrix), display(matrix, 0.25, "blue_stained_glass")]),
+                           ("colors_reverse", [display(matrix, 1, "blue_stained_glass"), display(matrix)]),
+                           ("mixed", [display(matrix), display(matrix, 1, "stone")]),
+                           ("hidden", [display(matrix), display(matrix, -1, "stone")]),
+                           ("opaque", [display(matrix, -1, "stone")])]:
+        blocks = [position("pos", (0, 2, 3)) + tag(3, "state", number(0)) + end] if name in ("wall", "stack_wall") else []
+        if name.startswith("groups"):
+            blocks.append(position("pos", (0, 0, 0)) + tag(3, "state", number(0)) + end)
+        save("display_" + name + ".nbt", position("size", (6, 6, 6)) +
+             sequence("palette", [text("Name", "minecraft:stone") + end]) +
+             sequence("blocks", blocks) + sequence("entities", entities))
+
+
+def cache_fixtures():
+    import json
+    import zipfile
+
+    # Same resource paths, different geometry. State JSON is stored and
+    # model JSON is deflated so both mapped ZIP paths are exercised.
+    for height in (4, 12):
+        path = Path(f"variant_{height}.zip")
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("assets/minecraft/blockstates/redstone_wire.json",
+                       json.dumps({"variants": {"": {"model": "block/cache_wire"}}}))
+            face = {"texture": "block/cache_wire", "tintindex": 0}
+            model = {"elements": [{"from": [0, 0, 0], "to": [16, height, 16],
+                                    "faces": {"up": face}}]}
+            z.writestr("assets/minecraft/models/block/cache_wire.json",
+                       json.dumps(model), compress_type=zipfile.ZIP_DEFLATED)
+    # A central directory entry must not point beyond the mapped file.
+    bad = bytearray(path.read_bytes())
+    offset = bad.index(b"PK\x01\x02") + 42
+    bad[offset:offset+4] = pack("<I", 0xfffffff0)
+    Path("variant_invalid.zip").write_bytes(bad)
+
+
 if __name__ == "__main__":
+    cache_fixtures()
+    display_fixtures()
     ids = ["minecraft:air", "minecraft:stone", "minecraft:oak_sign"]
     size = (4, 3, 2)
     board = (2, 1, 1)
@@ -155,10 +252,27 @@ if __name__ == "__main__":
         blocks.append(position("pos", point) + tag(3, "state", number(state)) + nbt + end)
     entity = sequence("pos", coords, 6) + compound("nbt", text("id", pig)) + end
     palette = sequence("palette", [text("Name", name) + end for name in ids])
+    for name, block in [("stained_box", "orange_stained_glass"), ("water_box", "water")]:
+        save(name + ".nbt", position("size", (12, 12, 12)) +
+             sequence("palette", [text("Name", "minecraft:" + block) + end]) +
+             sequence("blocks", [position("pos", (x, y, z)) + tag(3, "state", number(0)) + end
+                                 for x in range(12) for y in range(12) for z in range(12)]) +
+             sequence("entities", []))
     save("mixed.nbt", position("size", size) + palette +
          sequence("blocks", blocks) + sequence("entities", [entity]))
     save("only_entity.nbt", position("size", size) + palette +
          sequence("blocks", []) + sequence("entities", [entity]))
+
+    def actor(kind, x, extra=b""):
+        pos = sequence("pos", [pack(">d", v) for v in (x, 0., 1.5)], 6)
+        turn = sequence("Rotation", [pack(">f", 15), pack(">f", 0)], 5)
+        return pos + compound("nbt", text("id", "minecraft:" + kind) + turn + extra) + end
+
+    sword = compound("Item", text("id", "minecraft:diamond_sword") + tag(3, "count", number(1)))
+    save("ray_mobs.nbt", position("size", (10, 3, 4)) + palette + sequence("blocks", []) +
+         sequence("entities", [actor("pig", .5), actor("zombie", 2), actor("chest_minecart", 3.5),
+                               actor("hopper_minecart", 5), actor("item", 6.5, sword),
+                               actor("slime", 8, tag(3, "Size", number(1))), actor("cow", 9.5)]))
 
     occlusion_fixtures()
     block_entity_fixtures()

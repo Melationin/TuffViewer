@@ -6,6 +6,7 @@
 #include <thumbcache.h>
 #include <wrl/client.h>
 #include <fstream>
+#include <cmath>
 #include <stdexcept>
 #include "cpu_snapshot.hpp"
 #include "viewer_camera.hpp"
@@ -13,48 +14,6 @@
 
 namespace thumb {
 using Microsoft::WRL::ComPtr;
-
-fs::path moduleDirectory(HMODULE module) {
-  wchar_t path[32768];
-  DWORD n = GetModuleFileNameW(module, path, ARRAYSIZE(path));
-  if (!n || n >= ARRAYSIZE(path)) throw std::runtime_error("Cannot locate program directory");
-  return fs::path(path).parent_path();
-}
-
-fs::path findJar(const fs::path& dir) {
-  std::error_code ec;
-  const auto fallback = dir / "fallback-4x4.zip";
-  const auto installed = dir / "materials";
-  if (fs::is_regular_file(installed / "use-4x4",ec) && fs::is_regular_file(fallback,ec))
-    return fallback;
-  // Explorer can request hundreds of files from the same apartment.
-  auto valid = [&](const fs::path& file) {
-    if (!fs::is_regular_file(file,ec)) return false;
-    static thread_local fs::path cached;
-    static thread_local fs::file_time_type stamp{};
-    const auto time = fs::last_write_time(file,ec);
-    if (!ec && file == cached && time == stamp) return true;
-    tuff::vkc::JarArchive zip;
-    if (!zip.open(file) || !zip.hasEntry("assets/minecraft/textures/block/stone.png") ||
-        !zip.hasEntry("assets/minecraft/blockstates/stone.json")) return false;
-    cached=file;
-    stamp=time;
-    return true;
-  };
-  if (valid(installed / "client.jar")) return installed / "client.jar";
-  for (const auto& file : fs::directory_iterator(dir, ec)) {
-    if (!_wcsicmp(file.path().extension().c_str(),L".jar") && valid(file.path())) return file.path();
-  }
-  wchar_t appData[MAX_PATH]{};
-  DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData));
-  if (n && n < ARRAYSIZE(appData)) {
-    for (const auto& entry : fs::directory_iterator(fs::path(appData)/".minecraft"/"versions", ec)) {
-      auto jar = entry.path() / (entry.path().filename().wstring() + L".jar");
-      if (valid(jar)) return jar;
-    }
-  }
-  return fs::is_regular_file(fallback,ec) ? fallback : fs::path{};
-}
 
 int formatIndex(const fs::path& path) {
   for (int i = 0; i < int(std::size(extensions)); ++i)
@@ -76,7 +35,7 @@ fs::path cacheRoot() {
 
 std::wstring jarIdentity(const fs::path& jar) {
   if (jar.empty()) return L"fallback";
-  return fs::absolute(jar).wstring() + L"|" + std::to_wstring(fs::file_size(jar)) +
+  return fs::absolute(jar).lexically_normal().make_preferred().wstring() + L"|" + std::to_wstring(fs::file_size(jar)) +
          L"|" + std::to_wstring(fs::last_write_time(jar).time_since_epoch().count());
 }
 
@@ -114,10 +73,13 @@ struct Digest {
   static void check(NTSTATUS status) {
     if (status < 0) throw std::runtime_error("SHA-256 failed");
   }
-  std::wstring compute(IStream* input, const std::wstring& key, const fs::path& spool = {}) {
+  void init(const std::wstring& key) {
     check(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
     check(BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0));
     check(BCryptHashData(hash, (PUCHAR)key.c_str(), ULONG((key.size()+1)*sizeof(wchar_t)), 0));
+  }
+  std::wstring compute(IStream* input, const std::wstring& key, const fs::path& spool = {}) {
+    init(key);
     STATSTG info{};
     oversized = SUCCEEDED(input->Stat(&info, STATFLAG_NONAME)) && info.cbSize.QuadPart > fileLimit;
     if (oversized) {
@@ -140,6 +102,9 @@ struct Digest {
     } else {
       hashAndSpool(input, spool);
     }
+    return finish();
+  }
+  std::wstring finish() {
     BYTE bytes[32];
     check(BCryptFinishHash(hash, bytes, sizeof(bytes), 0));
     std::wstring name;
@@ -263,10 +228,68 @@ Image lookup(const fs::path& path, const fs::path& jar) {
   return entry;
 }
 
-void publishOpened(const fs::path& path, const Image& entry, const uint8_t* rgba) {
-  if (fs::last_write_time(path) != entry.modified) return;
-  if (!entry.hit) publish(entry.png, rgba);
-  refreshShell(path, !entry.hit);
+OpenKey::OpenKey(const fs::path& file,const fs::path& resources)
+    : path(fs::absolute(file)),jar(resources) {
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info))
+    throw std::runtime_error("Cannot stat thumbnail source");
+  length=uint64_t(info.nFileSizeHigh)<<32 | info.nFileSizeLow;
+  stamp=info.ftLastWriteTime;
+  bytes.reserve(size_t(length>fileLimit ? 3*chunk : length));
+}
+
+void OpenKey::consume(const uint8_t* data,size_t n) noexcept {
+  if (offset>length || n>length-offset) {offset=length+1;return;}
+  const auto end=offset+n;
+  if (length<=fileLimit) {
+    bytes.insert(bytes.end(),data,data+n);
+  } else {
+    const auto last=length-chunk;
+    for (uint64_t start:{uint64_t(0),last/2,last}) {
+      const auto lo=std::max(offset,start),hi=std::min(end,start+chunk);
+      if (lo<hi) bytes.insert(bytes.end(),data+(lo-offset),data+(hi-offset));
+    }
+  }
+  offset=end;
+}
+
+void OpenKey::saveFrame(std::vector<uint8_t> pixels,unsigned w,unsigned h) const {
+  if (!w || !h || pixels.size()!=size_t(w)*h*4 || length!=offset) return;
+  Digest digest;
+  digest.init(jarIdentity(jar)+extensions[formatIndex(path)]);
+  if (length>fileLimit) {
+    Digest::check(BCryptHashData(digest.hash,(PUCHAR)&length,sizeof(length),0));
+    Digest::check(BCryptHashData(digest.hash,(PUCHAR)&stamp,sizeof(stamp),0));
+  }
+  Digest::check(BCryptHashData(digest.hash,(PUCHAR)bytes.data(),ULONG(bytes.size()),0));
+  const auto png=cacheRoot()/digest.finish();
+  if (!readPng(png).empty()) return;
+  // Aspect fit, averaging premultiplied samples to avoid dark transparent edges.
+  const unsigned rw=std::max(1u,unsigned(std::lround(double(size)*w/std::max(w,h))));
+  const unsigned rh=std::max(1u,unsigned(std::lround(double(size)*h/std::max(w,h))));
+  std::vector<uint8_t> out(size*size*4);
+  for (unsigned y=0;y<rh;++y) for (unsigned x=0;x<rw;++x) {
+    const unsigned x0=x*w/rw,y0=y*h/rh;
+    const unsigned x1=std::max(x0+1,(x+1)*w/rw),y1=std::max(y0+1,(y+1)*h/rh);
+    uint64_t rgb[3]{},alpha=0;
+    for (unsigned j=y0;j<y1;++j) for (unsigned i=x0;i<x1;++i) {
+      const auto* p=pixels.data()+4*(size_t(j)*w+i);
+      for (unsigned c=0;c<3;++c) rgb[c]+=unsigned(p[c])*p[3];
+      alpha+=p[3];
+    }
+    if (!alpha) continue;
+    auto* q=out.data()+4*((y+(size-rh)/2)*size+x+(size-rw)/2);
+    for (unsigned c=0;c<3;++c) q[c]=uint8_t((rgb[c]+alpha/2)/alpha);
+    const auto count=(x1-x0)*(y1-y0);
+    q[3]=uint8_t((alpha+count/2)/count);
+  }
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info) ||
+      CompareFileTime(&info.ftLastWriteTime,&stamp)!=0) return;
+  publish(png,out.data());
+  // Let Explorer request the published cache entry. Forcing extraction here
+  // would reopen the projection inside the viewer.
+  SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,path.c_str(),nullptr);
 }
 
 Image Session::file(const fs::path& path, const fs::path& jar, bool refresh, bool scan) {
@@ -344,11 +367,12 @@ Image Session::request(IStream* input, int format, const fs::path& path, const f
   std::array<uint8_t, 16*16*4> light;
   light.fill(255);
   tuff::vkc::CpuSnapshotStats timing;
+  tuff::vkc::CpuSceneCache cache(scene.world,scene.assets,nullptr,threads);
   auto render = [&](const auto& view, int w, int h) {
     config.width = w;
     config.height = h;
-    if (!tuff::vkc::runCpuRaymarchSnapshots(scene.assets, scene.world, light, config, {view},
-                                           timing, error, threads, &result.rgba))
+    if (!tuff::vkc::drawCpuFrame(scene.assets,scene.world,light,config,view,cache,
+                                 timing,error,result.rgba,threads))
       throw std::runtime_error(error);
     return result.rgba.data();
   };

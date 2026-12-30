@@ -44,7 +44,8 @@ int wmain(int argc, wchar_t** argv) try {
       auto result = session.file(argv[i], jar, refresh, scan);
       auto ms = duration<double, std::milli>(steady_clock::now()-start).count();
       std::cout << (result.hit ? "hit" : result.reused ? "warm" : "cold") << "  "
-                << std::fixed << std::setprecision(2) << ms << " ms  256x256 16 spp  "
+                << std::fixed << std::setprecision(2) << ms << " ms  256x256"
+                << (result.hit ? "  " : " 16 spp  ")
                 << tuff::vkc::utf8FromWide(result.png.wstring()) << std::endl;
     } catch (const std::exception& e) {
       std::cerr << tuff::vkc::utf8FromWide(argv[i]) << "  " << e.what() << std::endl;

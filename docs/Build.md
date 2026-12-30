@@ -12,13 +12,15 @@ cmake --build --preset gcc-release
 cmake --install build-gcc --component Viewer --prefix build-gcc/portable
 ```
 
+Viewer 安装组件同时包含查看器、离线命令行程序和缩略图组件。只需命令行程序时，配置时加 `-DDDA_BUILD_VIEWER=OFF`，构建目标选 `tuff_dda_render`，直接在构建目录运行。
+
 依赖已收在 third_party。包含 Dear ImGui 源文件、带哈希校验的 zlib-ng 2.3.3 源码压缩包、OIDN 2.5.1 头文件和 Windows CPU/CUDA 运行库。无需原开发目录、客户端 JAR 或联网即可构建。运行时请保留 shaders 和 fallback-4x4.zip，含 OIDN 的版本还需要 oidn 目录。源码 MIT 许可不覆盖第三方组件或 Minecraft 资源。
 
 默认构建含 OIDN 的版本。若只需要光追且无需神经网络降噪，可使用独立构建目录和以下命令，无需 OIDN SDK 或运行库。
 
 ```powershell
 cmake -S . -B build-no-oidn -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc -DTUFF_WITH_OIDN=OFF
-cmake --build build-no-oidn --target tuff_viewer TuffThumb TuffThumbnail --parallel 5
+cmake --build build-no-oidn --target tuff_viewer tuff_dda_render TuffThumb TuffThumbnail --parallel 5
 cmake --install build-no-oidn --component Viewer --prefix build-no-oidn/portable
 ```
 

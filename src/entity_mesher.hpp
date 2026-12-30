@@ -31,6 +31,6 @@ EntityRenderScene buildEntityRenderScene(
     const AssetPack& assets,
     double originX,
     double originY,
-    double originZ, LoadProgress progress = {});
+    double originZ, LoadProgress progress = {}, bool rasterDisplays = true, bool entityHardwareRT = false);
 
 } // namespace tuff::vkc

@@ -1,7 +1,10 @@
 #include "cpu_snapshot.hpp"
+#include "medium_masks.hpp"
+#include "model_bounds.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +18,7 @@
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include "cpu_entities.hpp"
 
 namespace tuff::vkc {
 namespace {
@@ -120,6 +124,32 @@ struct HitInfo {
 };
 
 struct TransState {
+  // Defer detail traversal until the block ray establishes a depth limit.
+  // At a translucent surface the limit is still unknown, so gather all hits.
+  const CpuEntities* pending;
+  const glm::vec3& origin;
+  const glm::vec3& dir;
+  const HeadlessSnapshotConfig& frame;
+  const glm::vec3& sun;
+  std::vector<CpuEntities::Hit>& scratch;
+  std::span<const CpuEntities::Hit> details{};
+  void gather(float limit=1e30f) {
+    if (!pending) return;
+    scratch.clear();
+    pending->trace(origin,dir,frame,sun,scratch,limit);
+    details=scratch;
+    pending=nullptr;
+  }
+  void blendUntil(float limit) {
+    if (pending) gather();
+    while (!details.empty() && details.front().t<=limit && remain>0.f) {
+      const auto& hit=details.front();
+      if (firstT<0) firstT=hit.t;
+      accum+=remain*hit.color.a*glm::vec3(hit.color);
+      remain*=1.f-hit.color.a;
+      details=details.subspan(1);
+    }
+  }
   uint32_t prevSid = 0u;
   uint32_t prevLayer = 0u;
   glm::vec3 accum{0.0f};
@@ -129,10 +159,47 @@ struct TransState {
   float medSigma = 0.0f;
 };
 
+// Same packed bounds and facing masks as raymarch_snapshot.comp. Cache the
+// decoded bounds once per state. Unrepresentable packs keep exact face tests.
+struct CpuModel {
+  glm::vec3 lo{},hi{};
+  bool bounded=false;
+  bool intersects(glm::vec3 o,glm::vec3 d,glm::vec3 inv) const {
+    if (!bounded || glm::any(glm::lessThan(glm::abs(d),glm::vec3(1e-7f)))) return true;
+    const auto pad=glm::abs(o)*2e-6f;
+    const auto a=(lo-pad-o)*inv,b=(hi+pad-o)*inv;
+    const auto nearT=glm::min(a,b),farT=glm::max(a,b);
+    return std::max({0.f,nearT.x,nearT.y,nearT.z})<=std::min({farT.x,farT.y,farT.z});
+  }
+  void decode(const BakedQuadGpu& q) {
+    bounded=(q.boundsMin|q.boundsMax)!=0;
+    for (unsigned k=0;k<3;k++) {
+      lo[k]=float((q.boundsMin>>(k*10))&1023u)/128.f-4.f;
+      hi[k]=float((q.boundsMax>>(k*10))&1023u)/128.f-4.f;
+    }
+    const auto margin=(hi-lo)*.0001f+.0001f;
+    lo-=margin;
+    hi+=margin;
+  }
+};
+
+// Signed area is the only nonzero component of an axial face normal.
+// Store it separately so CPU preparation never mutates the source mesh.
+struct CpuPlane {
+  float area,invN2;
+};
+
 struct CpuRaymarchCtx {
+  const CpuPlane* planes=nullptr;
+  const CpuModel* models=nullptr;
+  // Each worker owns its scratch storage until it has completed its rows.
+  mutable std::vector<CpuEntities::Hit> hits;
+  const CpuEntities* entities=nullptr;
+  const HeadlessSnapshotConfig* frame=nullptr;
   // Raw world pointers (zero bounds-check overhead in inner loops)
   const int32_t* sectionGrid = nullptr;
   const RaymarchBrickMeta* brickMeta = nullptr;
+  const MediumMasks* media = nullptr;
   const uint32_t* brickVoxels = nullptr;
   const uint32_t* brickLights = nullptr;
   const BlockRenderInfo* blocks = nullptr;
@@ -158,6 +225,8 @@ struct CpuRaymarchCtx {
   bool enableSunShadow = false;
   bool hasBrickLights = false;
   bool volumetricTrans = false;
+  float mediumSigma = 0.f;
+  float mediumAbsorption() const { return mediumSigma; }
   bool sliceEnabled = false;
   float sliceMinY = -64.0f;
   float sliceMaxY = 384.0f;
@@ -400,6 +469,7 @@ struct CpuRaymarchCtx {
   }
 
   inline glm::vec3 evaluateSky(const glm::vec3& dir) const {
+    if (frame->overrideSky) return glm::vec3(glm::unpackUnorm4x8(frame->backgroundRgba));
     const float up = std::clamp(dir.y, 0.0f, 1.0f);
     glm::vec3 skyCol = glm::mix(horizonFog, zenith, std::pow(up, 0.55f));
     if (dir.y < 0.0f) {
@@ -438,15 +508,25 @@ struct CpuRaymarchCtx {
     ts.medSigma = 0.0f;
   }
 
-  static inline bool integrateMediumStep(float dt, const glm::ivec3& exactVox, uint32_t hDir,
+  static inline bool integrateMediumStep(float start, float dt, const glm::ivec3& exactVox, uint32_t hDir,
                                          uint32_t stateId, uint32_t layer,
                                          TransState& ts, HitInfo& outHit) {
     if (dt <= 0.0f || ts.medSigma <= 0.0f) {
       return false;
     }
-    const float absorb = 1.0f - std::exp(-ts.medSigma * dt);
-    ts.accum += ts.remain * (ts.medRgb * absorb);
-    ts.remain *= (1.0f - absorb);
+    const float end=start+dt;
+    auto integrate=[&](float to) {
+      const float absorb=1.f-std::exp(-ts.medSigma*(to-start));
+      ts.accum+=ts.remain*(ts.medRgb*absorb);
+      ts.remain*=1.f-absorb;
+      start=to;
+    };
+    if (ts.pending) ts.gather();
+    while (!ts.details.empty() && ts.details.front().t<end && ts.remain>0.f) {
+      integrate(std::max(start,ts.details.front().t));
+      ts.blendUntil(start);
+    }
+    integrate(end);
     if (ts.remain < 0.03f) {
       outHit.hit = true;
       outHit.isCustomOrCross = false;
@@ -554,7 +634,7 @@ struct CpuRaymarchCtx {
       if (sameMedium) {
         if (volumetricTrans) {
           const glm::ivec3 exactVox(glm::floor(ro + rd * (tVox + 1e-4f)));
-          return integrateMediumStep(std::max(tEnd - tVox, 0.0f), exactVox, entryDir, stateId, layer, ts, outHit);
+          return integrateMediumStep(tVox, std::max(tEnd - tVox, 0.0f), exactVox, entryDir, stateId, layer, ts, outHit);
         }
         return false;
       }
@@ -586,6 +666,7 @@ struct CpuRaymarchCtx {
       }
 
       const float a = std::clamp(tex.a, 0.12f, 0.88f);
+      ts.blendUntil(tHit);
       if (ts.firstT < 0.0f) ts.firstT = tHit;
       const float shade = kDirShade[hDir];
 
@@ -611,8 +692,9 @@ struct CpuRaymarchCtx {
         ts.remain *= (1.0f - aSurf);
       }
       ts.medRgb = rgb * lm;
-      ts.medSigma = std::clamp(a * 0.38f, 0.08f, 0.45f);
-      return integrateMediumStep(std::max(tEnd - tHit, 0.0f), exactVox, hDir, stateId, layer, ts, outHit);
+      ts.medSigma = (meta & kBlockFlagStainedGlass) ? mediumAbsorption()
+                                                   : std::clamp(a * 0.38f, 0.08f, 0.45f);
+      return integrateMediumStep(tHit, std::max(tEnd - tHit, 0.0f), exactVox, hDir, stateId, layer, ts, outHit);
     }
 
     if (layer == 2u) {
@@ -690,9 +772,67 @@ struct CpuRaymarchCtx {
       bool bestIsTrans = false;
       HitInfo candHit{};
 
-      for (uint32_t qi = 0u; qi < qCount; ++qi) {
+      // Reject the model only, never a waterlogged voxel's fluid.
+      const auto count = qCount && models[stateId].intersects(roL,rd,invRd) ? qCount : 0u;
+      const bool axial = (meta & kBlockFlagAxisModel) != 0;
+      const bool masked = axial && count >= 4 && count <= 64;
+      uint64_t remaining = 0;
+      if (masked) {
+        auto word = [&](uint32_t start) -> uint64_t {
+          const auto* f=bakedQuads+qOff+start;
+          return (rd.x<0 ? f[0].boundsMin : f[0].boundsMax) |
+                 (rd.y<0 ? f[1].boundsMin : f[1].boundsMax) |
+                 (rd.z<0 ? f[2].boundsMin : f[2].boundsMax);
+        };
+        remaining=word(1);
+        if (count>32) remaining|=word(4)<<32;
+      }
+      for (uint32_t index=0; index<count; ++index) {
+        uint32_t qi=index;
+        if (masked) {
+          if (!remaining) break;
+          qi=std::countr_zero(remaining); // Keep original order for coplanar faces.
+          remaining&=remaining-1;
+        }
         const BakedQuadGpu& q = bakedQuads[qOff + qi];
         const uint32_t qMeta = q.meta;
+        const glm::vec3 p0(q.pos[0][0], q.pos[0][1], q.pos[0][2]);
+        const glm::vec3 p1(q.pos[1][0], q.pos[1][1], q.pos[1][2]);
+        const glm::vec3 p3(q.pos[3][0], q.pos[3][1], q.pos[3][2]);
+        const glm::vec3 e1 = p1 - p0;
+        const glm::vec3 e2 = p3 - p0;
+        glm::vec3 nRaw(0.f),pHit;
+        float invN2,denom,tHit,a,b;
+        if (axial) {
+          // Preserve the original area factors, face order and tolerances.
+          // Dividing by rd[n] directly changes rounding at shared edges.
+          const unsigned n=(qMeta>>12)&3u, u=(n+1)%3, v=(n+2)%3;
+          const auto plane=planes[qOff+qi];
+          denom=rd[n]*plane.area;
+          if (denom >= -1e-7f) continue;
+          tHit=((p0[n]-roL[n])*plane.area)/denom;
+          if (tHit < 0.f || tHit >= bestT) continue;
+          pHit=roL+rd*tHit;
+          const auto h=pHit-p0;
+          nRaw[n]=plane.area;
+          invN2=plane.invN2;
+          a=((h[u]*e2[v]-h[v]*e2[u])*plane.area)*invN2;
+          b=((e1[u]*h[v]-e1[v]*h[u])*plane.area)*invN2;
+        } else {
+          nRaw=glm::cross(e1,e2);
+          const float n2=glm::dot(nRaw,nRaw);
+          if (n2 < 1e-10f) continue;
+          denom=glm::dot(rd,nRaw);
+          if (denom >= -1e-7f) continue;
+          tHit=glm::dot(p0-roL,nRaw)/denom;
+          if (tHit < 0.f || tHit >= bestT) continue;
+          pHit=roL+rd*tHit;
+          const auto h=pHit-p0;
+          invN2=1.f/n2;
+          a=glm::dot(glm::cross(h,e2),nRaw)*invN2;
+          b=glm::dot(glm::cross(e1,h),nRaw)*invN2;
+        }
+        if (a < -1e-4f || a > 1.0001f || b < -1e-4f || b > 1.0001f) continue;
         const uint32_t cullFace = qMeta & 7u;
         if (cullFace < 6u) {
           const uint32_t nbSid = sampleWorldVoxelState(
@@ -705,25 +845,6 @@ struct CpuRaymarchCtx {
           }
         }
 
-        const glm::vec3 p0(q.pos[0][0], q.pos[0][1], q.pos[0][2]);
-        const glm::vec3 p1(q.pos[1][0], q.pos[1][1], q.pos[1][2]);
-        const glm::vec3 p3(q.pos[3][0], q.pos[3][1], q.pos[3][2]);
-        const glm::vec3 e1 = p1 - p0;
-        const glm::vec3 e2 = p3 - p0;
-        const glm::vec3 nRaw = glm::cross(e1, e2);
-        const float n2 = glm::dot(nRaw, nRaw);
-        if (n2 < 1e-10f) continue;
-        const float denom = glm::dot(rd, nRaw);
-        if (denom >= -1e-7f) continue;
-        const float tHit = glm::dot(p0 - roL, nRaw) / denom;
-        if (tHit < 0.0f || tHit >= bestT) continue;
-
-        const glm::vec3 pHit = roL + rd * tHit;
-        const glm::vec3 h = pHit - p0;
-        const float invN2 = 1.0f / n2;
-        float a = glm::dot(glm::cross(h, e2), nRaw) * invN2;
-        float b = glm::dot(glm::cross(e1, h), nRaw) * invN2;
-        if (a < -1e-4f || a > 1.0001f || b < -1e-4f || b > 1.0001f) continue;
         a = std::clamp(a, 0.0f, 1.0f);
         b = std::clamp(b, 0.0f, 1.0f);
 
@@ -798,6 +919,7 @@ struct CpuRaymarchCtx {
             lm = lightmapRgb[15u * 16u + 0u];
           }
           const float a = std::clamp(candHit.albedo.a, 0.02f, 0.98f);
+          ts.blendUntil(candHit.t);
           if (ts.firstT < 0.0f) ts.firstT = candHit.t;
           const float shade = (candHit.dir < 6u) ? kDirShade[candHit.dir] : 1.0f;
           ts.accum += ts.remain * (glm::vec3(candHit.albedo) * lm * shade * a);
@@ -895,6 +1017,7 @@ struct CpuRaymarchCtx {
       return false;
     }
 
+    const auto spans = media ? media[sec.x + sec.z*dimSecX + sec.y*strideY] : MediumMasks{};
     const glm::ivec3 secOrigin = sec * 16;
     const glm::vec3 pLocal = (ro + rd * (tSecStart + 1e-4f)) - glm::vec3(secOrigin);
     glm::ivec3 sub = glm::clamp(glm::ivec3(glm::floor(pLocal * 0.25f)), glm::ivec3(0), glm::ivec3(3));
@@ -906,14 +1029,22 @@ struct CpuRaymarchCtx {
       const float tNext = std::min(std::min(tMaxSub.x, std::min(tMaxSub.y, tMaxSub.z)), tSecEnd);
       const uint32_t bit = static_cast<uint32_t>(sub.x) + static_cast<uint32_t>(sub.z) * 4u +
                            static_cast<uint32_t>(sub.y) * 16u;
-      if (isUniformCustom || (((mask >> bit) & 1ULL) != 0ULL)) {
-        if (marchBrickSub(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaVox,
+      const uint64_t flag = uint64_t(1) << bit;
+      if (!(mask & flag)) {
+        resetTransMedia(ts);
+      } else if (tNext > tCur && (spans.water & flag) &&
+          (!volumetricTrans || !hasBrickLights || mediumSigma == 0.f)) {
+        resetTransMedia(ts);
+        if (volumetricTrans) absorbWater(secOrigin + sub*4, tCur, tNext-tCur, ts);
+      } else {
+        const bool glass = tNext > tCur && (spans.glass & flag) && ts.prevSid &&
+                           readBrickVoxelFast(*metaPtr, sub.x*4, sub.y*4, sub.z*4) == ts.prevSid;
+        if ((!glass || !skipGlassSpan(tNext-tCur, volumetricTrans, ts)) &&
+            marchBrickSub(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaVox,
                           sec, sub, isUniformCustom, uniformSid, metaPtr,
                           tCur, tNext, dir, ts, outHit)) {
           return true;
         }
-      } else {
-        resetTransMedia(ts);
       }
       if (tMaxSub.x <= tMaxSub.y && tMaxSub.x <= tMaxSub.z) {
         tCur = tMaxSub.x;
@@ -1092,6 +1223,15 @@ struct CpuRaymarchCtx {
     outBlk = std::max(blkAvg, static_cast<float>(selfLight & 0xFu));
   }
 
+  // The four corners are constant for a face during this frame. Cache them
+  // per worker; interpolation is still performed at each sample position.
+  struct FaceLight {
+    glm::ivec3 voxel{};
+    uint32_t dir=UINT32_MAX, floor=0;
+    float ao[4]{},block[4]{},sky[4]{};
+  };
+  mutable std::array<FaceLight,16> faces{};
+
   inline void computeVanillaAoAndLight(const HitInfo& hit, float& outAo, glm::vec2& outLight) const {
     const uint32_t selfL = hasBrickLights ? sampleWorldLight(hit.vox.x, hit.vox.y, hit.vox.z) : 0xF0u;
     if (hit.dir >= 6u) {
@@ -1142,15 +1282,20 @@ struct CpuRaymarchCtx {
     const bool smoothLight = hasBrickLights && !hit.isCustomOrCross;
     const uint32_t selfFloor = hit.isCustomOrCross ? selfL : 0u;
 
-    float ao00, ao10, ao01, ao11;
-    float b00, b10, b01, b11;
-    float s00, s10, s01, s11;
-    evalCornerAoLight(front, -axisU, -axisV, selfFloor, ao00, b00, s00);
-    evalCornerAoLight(front,  axisU, -axisV, selfFloor, ao10, b10, s10);
-    evalCornerAoLight(front, -axisU,  axisV, selfFloor, ao01, b01, s01);
-    evalCornerAoLight(front,  axisU,  axisV, selfFloor, ao11, b11, s11);
-
-    outAo = glm::mix(glm::mix(ao00, ao10, fu), glm::mix(ao01, ao11, fu), fv);
+    const auto v=glm::uvec3(hit.vox);
+    auto& face=faces[(v.x+v.y*3u+v.z*7u+hit.dir*5u)&15u];
+    if (face.dir!=hit.dir || face.voxel!=hit.vox || face.floor!=selfFloor) {
+      face.dir=hit.dir;
+      face.voxel=hit.vox;
+      face.floor=selfFloor;
+      for (unsigned i=0;i<4;++i)
+        evalCornerAoLight(front, (i&1) ? axisU : -axisU, (i&2) ? axisV : -axisV,
+                          selfFloor, face.ao[i], face.block[i], face.sky[i]);
+    }
+    auto interpolate=[&](const float* x) {
+      return glm::mix(glm::mix(x[0],x[1],fu),glm::mix(x[2],x[3],fu),fv);
+    };
+    outAo=interpolate(face.ao);
     if (!hasBrickLights) {
       outLight = {0.5f / 16.0f, 15.5f / 16.0f};
     } else if (!smoothLight) {
@@ -1159,8 +1304,8 @@ struct CpuRaymarchCtx {
       const float sky = static_cast<float>(std::max(selfL >> 4u, fl >> 4u));
       outLight = {(blk + 0.5f) / 16.0f, (sky + 0.5f) / 16.0f};
     } else {
-      const float blk = glm::mix(glm::mix(b00, b10, fu), glm::mix(b01, b11, fu), fv);
-      const float sky = glm::mix(glm::mix(s00, s10, fu), glm::mix(s01, s11, fu), fv);
+      const float blk = interpolate(face.block);
+      const float sky = interpolate(face.sky);
       outLight = {(blk + 0.5f) / 16.0f, (sky + 0.5f) / 16.0f};
     }
   }
@@ -1176,9 +1321,13 @@ struct CpuRaymarchCtx {
   // Keep samples premultiplied until the pixel is resolved (including glass).
   glm::vec4 traceRay(const glm::vec3& ro, const glm::vec3& rd,
                      const glm::vec3& rdDx, const glm::vec3& rdDy) const {
-    if (dimSecX == 0u || dimSecY == 0u || dimSecZ == 0u) {
-      return transparent ? glm::vec4(0.f) : glm::vec4(evaluateSky(rd), 1.f);
-    }
+    TransState ts{entities,ro,rd,*frame,sunDir,hits};
+    auto miss=[&]() {
+      ts.blendUntil(1e30f);
+      return transparent ? glm::vec4(ts.accum,1.f-ts.remain)
+                         : glm::vec4(ts.accum+ts.remain*evaluateSky(rd),1.f);
+    };
+    if (!dimSecX || !dimSecY || !dimSecZ) return miss();
 
     const glm::vec3 safeRd(
         std::abs(rd.x) < 1e-7f ? (rd.x >= 0.0f ? 1e-7f : -1e-7f) : rd.x,
@@ -1202,7 +1351,7 @@ struct CpuRaymarchCtx {
     const float tExit = std::min(std::min(tLg.x, std::min(tLg.y, tLg.z)), maxRange);
 
     if (tExit <= tEnter) {
-      return transparent ? glm::vec4(0.f) : glm::vec4(evaluateSky(rd), 1.f);
+      return miss();
     }
 
     const glm::ivec3 stepSign(rd.x >= 0.0f ? 1 : -1, rd.y >= 0.0f ? 1 : -1, rd.z >= 0.0f ? 1 : -1);
@@ -1232,7 +1381,6 @@ struct CpuRaymarchCtx {
       else                                  dir = (rd.z >= 0.0f) ? 5u : 4u;
     }
 
-    TransState ts{};
     HitInfo hit{};
 
     for (uint32_t s = 0u; s < 1024u; ++s) {
@@ -1254,7 +1402,7 @@ struct CpuRaymarchCtx {
               if (volumetricTrans) {
                 const glm::ivec3 midGv = glm::clamp(glm::ivec3(glm::floor(ro + rd * ((tCur + tNext) * 0.5f))),
                                                     sec * 16, sec * 16 + 15);
-                if (integrateMediumStep(std::max(tNext - tCur, 0.0f), midGv, dir, uniformSid, uLayer, ts, hit)) {
+                if (integrateMediumStep(tCur, std::max(tNext - tCur, 0.0f), midGv, dir, uniformSid, uLayer, ts, hit)) {
                   break;
                 }
               }
@@ -1307,8 +1455,13 @@ struct CpuRaymarchCtx {
       }
     }
 
-    if (!hit.hit) {
-      if (transparent) return glm::vec4(ts.accum, 1.f - ts.remain);
+    const float limit=hit.hit ? hit.t : 1e30f;
+    // Leave slack for rounding between world-space DDA and transformed
+    // model-space slabs. The final blend still uses the exact voxel depth.
+    ts.gather(limit + .001f + limit*1e-5f);
+    ts.blendUntil(limit);
+    if (!hit.hit || ts.remain==0.f) {
+      if (transparent && !hit.hit) return glm::vec4(ts.accum, 1.f - ts.remain);
       const glm::vec3 skyRgb = evaluateSky(rd);
       if (ts.firstT >= 0.0f) {
         const glm::vec3 relPos = (ro - baseRo) + rd * ts.firstT;
@@ -1412,34 +1565,132 @@ struct CpuRaymarchCtx {
   }
 };
 
+void setupView(CpuRaymarchCtx& ctx,const HeadlessSnapshotConfig& cfg,const SnapshotView& view) {
+  ctx.frame = &cfg;
+  ctx.aspect = static_cast<float>(cfg.width) / static_cast<float>(std::max(1u, cfg.height));
+  const float clampedPitch = std::clamp(view.camera.pitch, -1.569f, 1.569f);
+  const float cy = std::cos(view.camera.yaw);
+  const float sy = std::sin(view.camera.yaw);
+  const float cp = std::cos(clampedPitch);
+  const float sp = std::sin(clampedPitch);
+  ctx.camFwd = glm::normalize(glm::vec3(cy * cp, sp, sy * cp));
+  ctx.camRight = glm::normalize(glm::cross(ctx.camFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
+  ctx.camUp = glm::cross(ctx.camRight, ctx.camFwd);
+  const glm::mat4 viewMat = glm::lookAtRH(glm::vec3(0.0f), ctx.camFwd, glm::vec3(0.0f, 1.0f, 0.0f));
+
+  const float nearPlane = 0.1f;
+  const float farPlane = std::max(view.renderDistanceBlocks * 2.5f, 8192.0f);
+  glm::mat4 proj(0.0f);
+  if (view.orthographic) {
+    const float halfH = std::max(1.0f, view.orthoHalfHeight);
+    const float halfW = halfH * ctx.aspect;
+    proj[0][0] = 1.0f / halfW;
+    proj[1][1] = -1.0f / halfH;
+    proj[2][2] = 1.0f / (farPlane - nearPlane);
+    proj[3][2] = farPlane / (farPlane - nearPlane);
+    proj[3][3] = 1.0f;
+  } else {
+    const float focalLen = 1.0f / std::tan(glm::radians(view.fovDeg) * 0.5f);
+    proj[0][0] = focalLen / ctx.aspect;
+    proj[1][1] = -focalLen;
+    proj[2][2] = nearPlane / (farPlane - nearPlane);
+    proj[2][3] = -1.0f;
+    proj[3][2] = (farPlane * nearPlane) / (farPlane - nearPlane);
+  }
+  ctx.invViewProj = glm::inverse(proj * viewMat);
+  ctx.orthographic = view.orthographic;
+  ctx.orthoHalfH = std::max(1.0f, view.orthoHalfHeight);
+
+  computeSkyAndFogColors(cfg.timeOfDay, ctx.sunDir, ctx.horizonFog, ctx.zenith);
+  ctx.sunRight = (std::abs(ctx.sunDir.y) < 0.99f)
+                     ? glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), ctx.sunDir))
+                     : glm::vec3(1.0f, 0.0f, 0.0f);
+  ctx.sunUp = glm::cross(ctx.sunDir, ctx.sunRight);
+}
 } // namespace
 
-bool runCpuRaymarchSnapshots(
-    const AssetPack& assets,
-    const RaymarchWorldData& rmWorld,
-    const std::array<uint8_t, 16 * 16 * 4>& lightmapRgba,
-    const HeadlessSnapshotConfig& cfg,
-    const std::vector<SnapshotView>& views,
-    CpuSnapshotStats& outStats,
-    std::string& outError,
-    uint32_t maxThreads,
-    std::vector<uint8_t>* rgba) {
+// DDA returns straight RGBA. The CPU backend may composite in-place.
+void composeBackground(const HeadlessSnapshotConfig& cfg,const SnapshotView& view,
+                       const uint8_t* foreground,uint8_t* output) {
+  CpuRaymarchCtx ctx{};
+  setupView(ctx,cfg,view);
+  const auto constant = ctx.evaluateSky(ctx.camFwd);
+  const unsigned workers = std::min({12u,std::max(1u,std::thread::hardware_concurrency()),
+                                    1u+unsigned(size_t(cfg.width)*cfg.height/131072)});
+  auto rows = [&](unsigned part) {
+    for (unsigned y=part*cfg.height/workers;y<(part+1)*cfg.height/workers;++y) {
+      if (cfg.cancel && cfg.cancel->load(std::memory_order_relaxed)) return;
+      for (unsigned x=0;x<cfg.width;++x) {
+        auto i=4*(size_t(y)*cfg.width+x);
+        auto p=foreground+i;
+        auto q=output+i;
+        if (p[3]==255) {
+          if (p!=q) std::copy_n(p,4,q);
+          continue;
+        }
+        const auto sky = cfg.overrideSky || view.orthographic ? constant :
+            ctx.evaluateSky(ctx.rayDirForUv((x+.5f)/cfg.width,(y+.5f)/cfg.height));
+        const float alpha=p[3]/255.f;
+        for (int k=0;k<3;++k)
+          q[k]=uint8_t(std::clamp(p[k]*alpha+sky[k]*(255-p[3])+.5f,0.f,255.f));
+        q[3]=255;
+      }
+    }
+  };
+  std::vector<std::jthread> pool;
+  for (unsigned j=1;j<workers;++j) pool.emplace_back(rows,j);
+  rows(0);
+}
+
+struct CpuSceneCache::Impl {
+  std::vector<CpuModel> models;
+  std::vector<CpuPlane> planes;
+  std::vector<MediumMasks> media;
+  std::unique_ptr<CpuEntities> entities;
+};
+
+CpuSceneCache::CpuSceneCache(const RaymarchWorldData& world,const AssetPack& assets,
+                             const EntityRenderScene* details,unsigned threads)
+    : data(std::make_unique<Impl>()) {
+  data->models.resize(assets.blockInfos.size());
+  data->planes.resize(assets.bakedQuads.size());
+  for (size_t i=0;i<data->models.size();++i) {
+    const auto& blk=assets.blockInfos[i];
+    if (!blk.bakedQuadCount) continue;
+    data->models[i].decode(assets.bakedQuads[blk.bakedQuadOffset]);
+    if (blk.meta & kBlockFlagAxisModel) {
+      for (uint32_t j=0;j<blk.bakedQuadCount;++j) {
+        const auto index=blk.bakedQuadOffset+j;
+        const auto& q=assets.bakedQuads[index];
+        const float area=planeArea(q,(q.meta>>12)&3u);
+        data->planes[index]={area,1.f/(area*area)};
+      }
+    }
+  }
+  data->media=buildMediumMasks(world,assets.blockInfos,threads);
+  if (details && !details->instances.empty())
+    data->entities=std::make_unique<CpuEntities>(*details,world,assets);
+}
+CpuSceneCache::~CpuSceneCache() = default;
+
+bool drawCpuFrame(const AssetPack& assets, const RaymarchWorldData& rmWorld,
+    const std::array<uint8_t,16*16*4>& lightmapRgba, const HeadlessSnapshotConfig& cfg,
+    const SnapshotView& view, const CpuSceneCache& cache, CpuSnapshotStats& outStats,
+    std::string& outError, std::vector<uint8_t>& rgba, uint32_t maxThreads) {
   outStats = {};
-  if (views.empty()) {
-    outError = "No snapshot views provided.";
+  if (!cfg.width || !cfg.height || cfg.width>65536 || cfg.height>65536) {
+    outError="Invalid CPU frame size";
     return false;
   }
-  if (rgba) {
-    if (views.size() != 1) {
-      outError = "In-memory output requires exactly one view.";
-      return false;
-    }
-    rgba->resize(size_t(cfg.width)*cfg.height*4);
-  }
-
+  rgba.resize(size_t(cfg.width)*cfg.height*4);
   CpuRaymarchCtx ctx{};
   ctx.transparent = cfg.overrideSky && (cfg.backgroundRgba >> 24) == 0;
   ctx.sectionGrid = rmWorld.sectionGrid.data();
+  const auto& mediumMasks = cache.data->media;
+  ctx.entities = cache.data->entities.get();
+  ctx.models = cache.data->models.data();
+  ctx.planes = cache.data->planes.data();
+  ctx.media = mediumMasks.empty() ? nullptr : mediumMasks.data();
   ctx.brickMeta = rmWorld.brickMeta.data();
   ctx.brickVoxels = rmWorld.brickVoxels.data();
   ctx.brickLights = rmWorld.brickLights.empty() ? nullptr : rmWorld.brickLights.data();
@@ -1476,133 +1727,63 @@ bool runCpuRaymarchSnapshots(
   ctx.enableSunShadow = cfg.enableSunShadow;
   ctx.hasBrickLights = !rmWorld.brickLights.empty();
   ctx.volumetricTrans = cfg.volumetricTranslucent;
+  ctx.mediumSigma = cfg.mediumAbsorption();
   ctx.sliceEnabled = cfg.slice.enabled;
   ctx.sliceMinY = static_cast<float>(cfg.slice.minY);
   ctx.sliceMaxY = static_cast<float>(cfg.slice.maxY);
   ctx.imgW = cfg.width;
   ctx.imgH = cfg.height;
   ctx.ssaa = (cfg.ssaa >= 4u) ? 4u : ((cfg.ssaa == 2u) ? 2u : 1u);
-  ctx.aspect = static_cast<float>(cfg.width) / static_cast<float>(std::max(1u, cfg.height));
 
   uint32_t numThreads = std::max(1u, std::thread::hardware_concurrency());
   if (maxThreads) numThreads = std::min(numThreads, maxThreads);
   outStats.threadCount = numThreads;
 
-  std::vector<uint32_t> framePixels(size_t(cfg.width) * cfg.height);
+  setupView(ctx,cfg,view);
+  const int32_t camSecX = static_cast<int32_t>(std::floor(view.camera.x / 16.0));
+  const int32_t camSecY = static_cast<int32_t>(std::floor(view.camera.y / 16.0));
+  const int32_t camSecZ = static_cast<int32_t>(std::floor(view.camera.z / 16.0));
+  const glm::vec3 camFract(
+      static_cast<float>(view.camera.x - static_cast<double>(camSecX) * 16.0),
+      static_cast<float>(view.camera.y - static_cast<double>(camSecY) * 16.0),
+      static_cast<float>(view.camera.z - static_cast<double>(camSecZ) * 16.0));
+  ctx.baseRo = glm::vec3(
+                   static_cast<float>(camSecX - ctx.minSecX) * 16.0f,
+                   static_cast<float>(camSecY - ctx.minSecY) * 16.0f,
+                   static_cast<float>(camSecZ - ctx.minSecZ) * 16.0f) +
+               camFract;
 
-  for (const SnapshotView& view : views) {
-    const float clampedPitch = std::clamp(view.camera.pitch, -1.569f, 1.569f);
-    const float cy = std::cos(view.camera.yaw);
-    const float sy = std::sin(view.camera.yaw);
-    const float cp = std::cos(clampedPitch);
-    const float sp = std::sin(clampedPitch);
-    ctx.camFwd = glm::normalize(glm::vec3(cy * cp, sp, sy * cp));
-    ctx.camRight = glm::normalize(glm::cross(ctx.camFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
-    ctx.camUp = glm::cross(ctx.camRight, ctx.camFwd);
-    const glm::mat4 viewMat = glm::lookAtRH(glm::vec3(0.0f), ctx.camFwd, glm::vec3(0.0f, 1.0f, 0.0f));
+  ctx.renderDist = view.renderDistanceBlocks;
+  ctx.fogStart = std::max(16.0f, view.renderDistanceBlocks * 0.72f);
+  ctx.fogEnd = std::max(ctx.fogStart + 16.0f, view.renderDistanceBlocks * 0.98f);
 
-    const float nearPlane = 0.1f;
-    const float farPlane = std::max(view.renderDistanceBlocks * 2.5f, 8192.0f);
-    glm::mat4 proj(0.0f);
-    if (view.orthographic) {
-      const float halfH = std::max(1.0f, view.orthoHalfHeight);
-      const float halfW = halfH * ctx.aspect;
-      proj[0][0] = 1.0f / halfW;
-      proj[1][1] = -1.0f / halfH;
-      proj[2][2] = 1.0f / (farPlane - nearPlane);
-      proj[3][2] = farPlane / (farPlane - nearPlane);
-      proj[3][3] = 1.0f;
-    } else {
-      const float focalLen = 1.0f / std::tan(glm::radians(view.fovDeg) * 0.5f);
-      proj[0][0] = focalLen / ctx.aspect;
-      proj[1][1] = -focalLen;
-      proj[2][2] = nearPlane / (farPlane - nearPlane);
-      proj[2][3] = -1.0f;
-      proj[3][2] = (farPlane * nearPlane) / (farPlane - nearPlane);
-    }
-    ctx.invViewProj = glm::inverse(proj * viewMat);
-    ctx.orthographic = view.orthographic;
-    ctx.orthoHalfH = std::max(1.0f, view.orthoHalfHeight);
-
-    const int32_t camSecX = static_cast<int32_t>(std::floor(view.camera.x / 16.0));
-    const int32_t camSecY = static_cast<int32_t>(std::floor(view.camera.y / 16.0));
-    const int32_t camSecZ = static_cast<int32_t>(std::floor(view.camera.z / 16.0));
-    const glm::vec3 camFract(
-        static_cast<float>(view.camera.x - static_cast<double>(camSecX) * 16.0),
-        static_cast<float>(view.camera.y - static_cast<double>(camSecY) * 16.0),
-        static_cast<float>(view.camera.z - static_cast<double>(camSecZ) * 16.0));
-    ctx.baseRo = glm::vec3(
-                     static_cast<float>(camSecX - ctx.minSecX) * 16.0f,
-                     static_cast<float>(camSecY - ctx.minSecY) * 16.0f,
-                     static_cast<float>(camSecZ - ctx.minSecZ) * 16.0f) +
-                 camFract;
-
-    ctx.renderDist = view.renderDistanceBlocks;
-    ctx.fogStart = std::max(16.0f, view.renderDistanceBlocks * 0.72f);
-    ctx.fogEnd = std::max(ctx.fogStart + 16.0f, view.renderDistanceBlocks * 0.98f);
-    computeSkyAndFogColors(cfg.timeOfDay, ctx.sunDir, ctx.horizonFog, ctx.zenith);
-    ctx.sunRight = (std::abs(ctx.sunDir.y) < 0.99f)
-                       ? glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), ctx.sunDir))
-                       : glm::vec3(1.0f, 0.0f, 0.0f);
-    ctx.sunUp = glm::cross(ctx.sunDir, ctx.sunRight);
-
-    StreamingImageWriter imgWriter;
-    if (!rgba && !imgWriter.begin(view.outputPath, cfg.width, cfg.height)) {
-      outError = "Failed to initialize streaming PNG writer: " + view.outputPath.string();
-      return false;
-    }
-
-    double viewRenderMs = 0.0;
-    double viewSaveMs = 0.0;
-    {
-      // Workers share one full-resolution image and balance work by scanline.
-      std::atomic<uint32_t> nextRow{0};
-      const auto tRen0 = std::chrono::steady_clock::now();
-      std::vector<std::jthread> workers;
-      workers.reserve(numThreads-1);
-      auto renderRows = [&]() {
-        for (;;) {
-          const uint32_t y = nextRow.fetch_add(1, std::memory_order_relaxed);
-          if (y >= cfg.height) break;
-          auto* row = framePixels.data() + size_t(y)*cfg.width;
-          for (uint32_t x = 0; x < cfg.width; ++x) row[x] = ctx.shadePixel(x, y);
+  // Workers write directly to the frame consumed by both preview and PNG.
+  std::atomic<uint32_t> nextRow{0};
+  const auto start=std::chrono::steady_clock::now();
+  std::atomic<bool> failed{false};
+  std::vector<std::jthread> workers;
+  workers.reserve(numThreads-1);
+  auto renderRows = [&]() {
+    try {
+      CpuRaymarchCtx worker=ctx;
+      while (!failed && !(cfg.cancel && cfg.cancel->load(std::memory_order_relaxed))) {
+        const uint32_t y=nextRow.fetch_add(1,std::memory_order_relaxed);
+        if (y>=cfg.height) break;
+        auto* row=rgba.data()+size_t(y)*cfg.width*4;
+        for (uint32_t x=0;x<cfg.width;++x) {
+          const auto pixel=worker.shadePixel(x,y);
+          std::memcpy(row+x*4,&pixel,4);
         }
-      };
-      for (uint32_t ti = 1; ti < numThreads; ++ti) workers.emplace_back(renderRows);
-      renderRows();
-      for (auto& w : workers) {
-        w.join();
       }
-      const auto tRen1 = std::chrono::steady_clock::now();
-      viewRenderMs += std::chrono::duration<double, std::milli>(tRen1 - tRen0).count();
-
-      const auto tSave0 = std::chrono::steady_clock::now();
-      if (rgba) {
-        std::memcpy(rgba->data(), framePixels.data(), framePixels.size()*4);
-      } else if (!imgWriter.writeBandRgba(reinterpret_cast<const uint8_t*>(framePixels.data()), cfg.height)) {
-        outError = "Streaming PNG writeRows failed: " + view.outputPath.string();
-        return false;
-      }
-      const auto tSave1 = std::chrono::steady_clock::now();
-      viewSaveMs += std::chrono::duration<double, std::milli>(tSave1 - tSave0).count();
-    }
-
-    const auto tFin0 = std::chrono::steady_clock::now();
-    if (!rgba && !imgWriter.finish()) {
-      outError = "Streaming PNG finish failed: " + view.outputPath.string();
-      return false;
-    }
-    const auto tFin1 = std::chrono::steady_clock::now();
-    viewSaveMs += std::chrono::duration<double, std::milli>(tFin1 - tFin0).count();
-
-    outStats.totalCpuRenderMs += viewRenderMs;
-    outStats.totalSaveMs += viewSaveMs;
-    if (!rgba) std::cout << "[CpuSnapshot] [" << view.label << "] " << cfg.width << "x" << cfg.height
-              << " (" << ctx.ssaa << "x" << ctx.ssaa << " SSAA, " << numThreads
-              << " threads): CPU " << std::fixed << std::setprecision(2) << viewRenderMs
-              << " ms, PNG save " << viewSaveMs << " ms -> " << view.outputPath.string() << "\n";
-  }
-
+    } catch (const std::bad_alloc&) { failed=true; }
+  };
+  for (uint32_t i=1;i<numThreads;++i) workers.emplace_back(renderRows);
+  renderRows();
+  for (auto& worker:workers) worker.join();
+  if (failed) { outError="CPU ray allocation failed"; return false; }
+  if (cfg.cancel && cfg.cancel->load()) return false;
+  outStats.totalCpuRenderMs=std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-start).count();
   return true;
 }
 

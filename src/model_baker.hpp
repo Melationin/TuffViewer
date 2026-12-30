@@ -2,7 +2,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
+#include <compare>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -45,7 +47,7 @@ public:
   void resetForNewWorld();
 
   // Builds the final TextureAtlasArray (loading only referenced textures) + AssetPack.
-  AssetPack finalizeAssetPack(bool animations = false);
+  AssetPack finalizeAssetPack();
   void releaseTransientCaches();
 
 private:
@@ -100,16 +102,35 @@ private:
   const json::Value* loadModelJson(const std::string& normModelPath);
   bool resolveModel(const std::string& modelRef, ResolvedModel& out);
 
+  // Values contain atlas layer IDs and must not outlive the texture registry.
+  struct VariantKey {
+    std::string block, model;
+    int rotX, rotY;
+    bool uvlock;
+    uint8_t tint;
+    uint16_t fixedTint;
+    auto operator<=>(const VariantKey&) const = default;
+  };
+  struct VariantMesh {
+    std::vector<BakedQuadGpu> quads;
+    std::vector<RaymarchBoxGpu> boxes;
+    std::array<uint16_t, 6> tex{};
+    bool simple = false, occludes = false, hasFace = false;
+  };
+  std::map<VariantKey, VariantMesh> variants_;
+  size_t variantBytes_ = 0;
+
+  void buildVariant(const VariantKey& key, VariantMesh& mesh);
   void bakeModelVariant(
       std::string_view shortBlockName,
       const std::vector<std::pair<std::string, std::string>>& props,
       const json::Value& variantObj,
       std::vector<BakedQuadGpu>& outQuads,
-      bool& outAllSimpleOpaqueCube,
+      bool& outSimpleCube,
       std::array<uint16_t, 6>& outSimpleCubeTex,
       bool& outSimpleCubeOccludes,
       bool& outHasAnyFace,
-      std::vector<RaymarchBoxGpu>* outBoxes = nullptr);
+      std::vector<RaymarchBoxGpu>& outBoxes);
 
   std::filesystem::path fallbackAssetDir_;
   JarArchive jar_;

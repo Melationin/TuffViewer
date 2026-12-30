@@ -1,6 +1,7 @@
 #pragma once
 
 #include "entity_types.hpp"
+#include "load_progress.hpp"
 
 #include <array>
 #include <atomic>
@@ -50,6 +51,7 @@ struct LoadedSchematic {
 bool loadSchematicFile(const std::filesystem::path& path, ModelBaker& baker,
                        LoadedSchematic& outSchematic, std::string& error,
                        SchematicProgressFn progress = {},
-                       const std::atomic<bool>* cancel = nullptr);
+                       const std::atomic<bool>* cancel = nullptr,
+                       SourceObserver* observer = nullptr);
 
 } // namespace tuff::vkc

@@ -1,4 +1,6 @@
 #include "model_baker.hpp"
+#include "model_bounds.hpp"
+#include "texture_bounds.hpp"
 #include "entity_mesher.hpp"
 #include "texture_decode_scope.hpp"
 
@@ -477,6 +479,8 @@ bool ModelBaker::init(const std::filesystem::path& clientJarPath,
   modelJsonCache_.clear();
   missingJsonCache_.clear();
 
+  variants_.clear();
+  variantBytes_ = 0;
   stateCache_.clear();
   bakedDetails_.clear();
   potSides_.clear();
@@ -509,6 +513,8 @@ void ModelBaker::registerFluidTextures() {
 
 void ModelBaker::resetForNewWorld() {
   std::lock_guard<std::mutex> lock(mutex_);
+  variants_.clear();
+  variantBytes_ = 0;
   stateCache_.clear();
   bakedDetails_.clear();
   potSides_.clear();
@@ -1426,24 +1432,51 @@ void ModelBaker::bakeModelVariant(
     const std::vector<std::pair<std::string, std::string>>& sortedProps,
     const json::Value& variantObj,
     std::vector<BakedQuadGpu>& outQuads,
-    bool& outAllSimpleOpaqueCube,
+    bool& outSimpleCube,
     std::array<uint16_t, 6>& outSimpleCubeTex,
     bool& outSimpleCubeOccludes,
     bool& outHasAnyFace,
-    std::vector<RaymarchBoxGpu>* outBoxes) {
+    std::vector<RaymarchBoxGpu>& outBoxes) {
+  const auto modelRef = variantObj.getString("model");
+  if (modelRef.empty()) return;
+  auto rotation = [&](const char* axis) { return ((variantObj.getInt(axis, 0) % 360) + 360) % 360; };
+  VariantKey key{std::string(shortBlockName), std::string(modelRef), rotation("x"), rotation("y"),
+                 variantObj.getBool("uvlock", false), TM_None, 0xFFFFu};
+  resolveTintForBlock(shortBlockName, sortedProps, key.tint, key.fixedTint);
 
-  const std::string_view modelRef = variantObj.getString("model");
-  if (modelRef.empty()) {
+  // Reuse each selected component, never the whole state. The caller still
+  // evaluates multipart rules in order, waterlogging, PBR, LOD and fallbacks.
+  auto append = [&](const VariantMesh& m) {
+    outQuads.insert(outQuads.end(), m.quads.begin(), m.quads.end());
+    outBoxes.insert(outBoxes.end(), m.boxes.begin(), m.boxes.end());
+    outSimpleCube = m.simple;
+    outSimpleCubeTex = m.tex;
+    outSimpleCubeOccludes = m.occludes;
+    outHasAnyFace = m.hasFace;
+  };
+  if (auto it = variants_.find(key); it != variants_.end()) {
+    append(it->second);
     return;
   }
+  VariantMesh mesh;
+  buildVariant(key, mesh);
+  append(mesh);
+  // A pack with many unique models must not retain a second unbounded mesh.
+  constexpr size_t budget = 16u * 1024u * 1024u;
+  const size_t bytes = sizeof(VariantKey) + key.block.capacity() + key.model.capacity() +
+                       sizeof(VariantMesh) + mesh.quads.capacity() * sizeof(BakedQuadGpu) +
+                       mesh.boxes.capacity() * sizeof(RaymarchBoxGpu);
+  if (bytes <= budget - variantBytes_) {
+    variants_.emplace(std::move(key), std::move(mesh));
+    variantBytes_ += bytes;
+  }
+}
+
+void ModelBaker::buildVariant(const VariantKey& key, VariantMesh& mesh) {
   ResolvedModel model;
-  if (!resolveModel(std::string(modelRef), model) || !model.elements) {
-    return;
-  }
-
-  const int rotX = ((variantObj.getInt("x", 0) % 360) + 360) % 360;
-  const int rotY = ((variantObj.getInt("y", 0) % 360) + 360) % 360;
-  const bool uvlock = variantObj.getBool("uvlock", false);
+  if (!resolveModel(key.model, model) || !model.elements) return;
+  const int rotX = key.rotX, rotY = key.rotY;
+  const bool uvlock = key.uvlock;
 
   auto resolveTexAlias = [&](std::string ref, bool& outForceTranslucent) -> std::string {
     for (int hop = 0; hop < 16 && !ref.empty() && ref[0] == '#'; ++hop) {
@@ -1485,7 +1518,8 @@ void ModelBaker::bakeModelVariant(
   const bool candidateSimpleCube = (elems.size() == 1 && rotX == 0 && rotY == 0);
   uint32_t seenSimpleFaceMask = 0;
   bool simpleCubeFailed = !candidateSimpleCube;
-  outSimpleCubeOccludes = true;
+  const bool stainedGlass = key.block.ends_with("_stained_glass");
+  mesh.occludes = true;
 
   for (const auto& elem : elems) {
     if (!elem.isObject()) {
@@ -1589,10 +1623,10 @@ void ModelBaker::bakeModelVariant(
 
       TextureAlphaKind alphaKind = TextureAlphaKind::Opaque;
       const uint16_t texLayer = getOrRegisterTexture(texRef, &alphaKind);
-      outHasAnyFace = true;
+      mesh.hasFace = true;
 
       if (alphaKind != TextureAlphaKind::Opaque || forceTranslucent) {
-        outSimpleCubeOccludes = false;
+        mesh.occludes = false;
       }
 
       // Base 4 corners matching terrain.vert CCW winding
@@ -1719,7 +1753,8 @@ void ModelBaker::bakeModelVariant(
       uint8_t tintMode = TM_None;
       uint16_t fixedTint565 = 0xFFFFu;
       if (const json::Value* tintVal = faceVal->find("tintindex"); tintVal && tintVal->asInt(-1) >= 0) {
-        resolveTintForBlock(shortBlockName, sortedProps, tintMode, fixedTint565);
+        tintMode = key.tint;
+        fixedTint565 = key.fixedTint;
         simpleCubeFailed = true;
       }
 
@@ -1728,7 +1763,10 @@ void ModelBaker::bakeModelVariant(
           (forceTranslucent || alphaKind == TextureAlphaKind::Translucent)
               ? 2u
               : ((alphaKind == TextureAlphaKind::Cutout) ? 1u : 0u);
-      if (renderPass != 0u) {
+      // A stained glass cube uses the implicit six faces only when their
+      // mappings and cull directions match the ordinary cube. Keep custom
+      // geometry, panes, rotated UVs and mixed render passes on the quad path.
+      if (stainedGlass ? (renderPass != 2u || cullDir != dir || !elemShade) : (renderPass != 0u)) {
         simpleCubeFailed = true;
       }
 
@@ -1745,11 +1783,11 @@ void ModelBaker::bakeModelVariant(
       }
       bq.texLayer = texLayer;
       bq.meta = packBakedQuadMeta(cullDir, shadeDir, renderPass, tintMode, useAo, fixedTint565);
-      outQuads.push_back(bq);
+      mesh.quads.push_back(bq);
 
       if (!simpleCubeFailed) {
         seenSimpleFaceMask |= (1u << dir);
-        outSimpleCubeTex[dir] = texLayer;
+        mesh.tex[dir] = texLayer;
       }
 
       elemHasFace = true;
@@ -1783,15 +1821,15 @@ void ModelBaker::bakeModelVariant(
         elemHasTranslucent = true;
       }
     }
-    if (outBoxes && elemHasFace && elemFirstTex != 0xFFFFu) {
-      outBoxes->push_back(buildRaymarchBoxGpu(
+    if (elemHasFace && elemFirstTex != 0xFFFFu) {
+      mesh.boxes.push_back(buildRaymarchBoxGpu(
           elemBMin, elemBMax, elemTex, elemFirstTex,
           elemTintMode, elemHasCutout, elemFixedTint565,
           false, elemHasTranslucent));
     }
   }
 
-  outAllSimpleOpaqueCube = (!simpleCubeFailed && seenSimpleFaceMask == 0x3Fu);
+  mesh.simple = (!simpleCubeFailed && seenSimpleFaceMask == 0x3Fu);
 }
 
 // Pottery sherds are position data. Only call after reading the block entities,
@@ -2049,7 +2087,7 @@ uint16_t ModelBaker::internBlockState(
                                         : bestVar;
         if (chosen && chosen->isObject()) {
           bakeModelVariant(shortName, sorted, *chosen, baked, simpleCube,
-                           simpleTex, simpleOccludes, hasAnyFace, &stateBoxes);
+                           simpleTex, simpleOccludes, hasAnyFace, stateBoxes);
         }
       }
     } else if (const json::Value* multipart = bsJson->find("multipart"); multipart && multipart->isArray()) {
@@ -2075,7 +2113,7 @@ uint16_t ModelBaker::internBlockState(
           bool partOccludes = false;
           bool partHasFace = false;
           bakeModelVariant(shortName, sorted, *chosen, baked, partSimple,
-                           partTex, partOccludes, partHasFace, &stateBoxes);
+                           partTex, partOccludes, partHasFace, stateBoxes);
           hasAnyFace = hasAnyFace || partHasFace;
           anyPart = true;
         }
@@ -2135,11 +2173,14 @@ uint16_t ModelBaker::internBlockState(
     info.faceTex[0] = static_cast<uint32_t>(simpleTex[0]) | (static_cast<uint32_t>(simpleTex[1]) << 16);
     info.faceTex[1] = static_cast<uint32_t>(simpleTex[2]) | (static_cast<uint32_t>(simpleTex[3]) << 16);
     info.faceTex[2] = static_cast<uint32_t>(simpleTex[4]) | (static_cast<uint32_t>(simpleTex[5]) << 16);
-    info.meta = packBlockMeta(RL_Opaque, simpleOccludes, false, TM_None, 0, false, false);
+    const bool stainedGlass = shortName.ends_with("_stained_glass") && !baked.empty();
+    info.meta = stainedGlass
+        ? packBlockMeta(RL_TranslucentCube, false, true, TM_None) | kBlockFlagStainedGlass
+        : packBlockMeta(RL_Opaque, simpleOccludes, false, TM_None);
     info.bakedQuadOffset = 0;
     info.bakedQuadCount = 0;
-    const uint8_t lOcc = simpleOccludes ? 0x3Fu : 0u;
-    info.lodMeta = packBlockLodMeta(1u, lOcc, false, false, TM_None, false, false, 0xFFFFu);
+    const uint8_t lOcc = simpleOccludes && !stainedGlass ? 0x3Fu : 0u;
+    info.lodMeta = packBlockLodMeta(stainedGlass ? 3u : 1u, lOcc, stainedGlass, false, TM_None, false, false, 0xFFFFu);
     info.lodFaceInset = 0u;
     newQuarterWeight = 4u;
   } else if (!baked.empty()) {
@@ -2374,49 +2415,7 @@ uint16_t ModelBaker::internBlockState(
   return newId;
 }
 
-// Append animation frames after all ordinary block layers. The renderer only
-// needs four layer indices per frame, so animation never re-uploads the atlas.
-static void appendFluidFrames(const JarArchive& jar, const std::string& sprite, uint32_t baseLayer,
-                              std::vector<std::vector<uint8_t>>& pixels, std::vector<bool>& cutout,
-                              std::vector<uint32_t>& ticks) {
-  const std::string path = "assets/minecraft/textures/" + sprite + ".png";
-  std::string metadata;
-  json::Value root;
-  if (!jar.readEntryText(path + ".mcmeta",metadata) || !json::parse(metadata,root)) return;
-  const auto* animation = root.find("animation");
-  if (!animation || !animation->isObject()) return;
-  uint32_t w = 0, h = 0;
-  std::vector<uint8_t> png, strip;
-  if (!jar.readEntry(path,png) || !decodePngNative(png.data(),png.size(),false,w,h,strip) ||
-      (w!=16 && w!=32) || h<=w || h%w || pixels.size()+h/w>2048) return;
-  const uint32_t first = uint32_t(pixels.size())-1;
-  const auto* time = animation->find("frametime");
-  const int duration = time ? time->asInt(1) : 1;
-  auto add = [&](int index,int count) {
-    if (index < 0 || uint32_t(index)>=h/w || count<1 || count>4096 || ticks.size()+count>65536)
-      return;
-    ticks.insert(ticks.end(),count,index==0 ? baseLayer : first+index);
-  };
-  if (const auto* frames = animation->find("frames"); frames && frames->isArray()) {
-    for (const auto& frame : frames->asArray()) {
-      if (frame.isObject()) {
-        const auto* index = frame.find("index");
-        const auto* length = frame.find("time");
-        if (index) add(index->asInt(-1),length ? length->asInt(duration) : duration);
-      } else add(frame.asInt(-1),duration);
-    }
-  } else {
-    for (uint32_t i=0; i<h/w; ++i) add(i,duration);
-  }
-  if (ticks.empty()) return;
-  const size_t bytes = size_t(w)*w*4;
-  for (size_t offset=bytes; offset<strip.size(); offset+=bytes) {
-    pixels.emplace_back(strip.begin()+offset,strip.begin()+offset+bytes);
-    cutout.push_back(false);
-  }
-}
-
-AssetPack ModelBaker::finalizeAssetPack(bool animations) {
+AssetPack ModelBaker::finalizeAssetPack() {
   std::lock_guard<std::mutex> lock(mutex_);
 
   AssetPack pack;
@@ -2437,6 +2436,13 @@ AssetPack ModelBaker::finalizeAssetPack(bool animations) {
         name.ends_with("chest")) info.fluidData |= 1u << 17;
   }
   pack.bakedQuads = bakedQuads_;
+  // Include late-bound block entities. Leave cached source geometry and UVs intact.
+  for (auto& block : pack.blockInfos) {
+    if (!block.bakedQuadCount) continue;
+    auto* faces = pack.bakedQuads.data() + block.bakedQuadOffset;
+    bakeModelBounds(faces, block.bakedQuadCount);
+    if (bakeAxisPlanes(faces, block.bakedQuadCount)) block.meta |= kBlockFlagAxisModel;
+  }
   pack.raymarchBoxes = raymarchBoxes_;
 
   const uint32_t layerCount = static_cast<uint32_t>(texLayerNames_.size());
@@ -2460,19 +2466,15 @@ AssetPack ModelBaker::finalizeAssetPack(bool animations) {
     }
   }
 
-  if (animations && hasJar_) {
-    for (unsigned i=0; i<4; ++i) {
-      if (!(i<2 ? usesWater_ : usesLava_)) continue;
-      const auto layer = waterStillLayer_ + i + (i>=2 ? 1 : 0); // skip water_overlay
-      appendFluidFrames(jar_,texLayerNames_[layer],layer,baseRgba,isCutout,pack.fluidFrames[i]);
-    }
-  }
+  trimBlockTextures(baseRgba, pack.bakedQuads, pack.blockInfos, waterStillLayer_);
   buildAtlasFromLayers(baseRgba, isCutout, pack.blockTextures, maxTileSize);
   return pack;
 }
 
 void ModelBaker::releaseTransientCaches() {
   std::lock_guard<std::mutex> lock(mutex_);
+  variants_.clear();
+  variantBytes_ = 0;
   std::unordered_map<std::string, LoadedTexture>{}.swap(texCache_);
   std::unordered_map<std::string, EntitySheet>{}.swap(entitySheetCache_);
   std::unordered_map<std::string, json::Value>{}.swap(blockstateJsonCache_);

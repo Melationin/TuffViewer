@@ -6,7 +6,9 @@
 #include <memory>
 #include <mutex>
 #include <vector>
+#include "material_source.hpp"
 #include "model_baker.hpp"
+#include "load_progress.hpp"
 
 namespace thumb {
 namespace fs = std::filesystem;
@@ -22,9 +24,9 @@ inline constexpr CLSID classes[] = {
   {0x77268923,0xe578,0x443c,{0xb9,0x54,0xf0,0x84,0xbc,0xd4,0x24,0xcd}},
 };
 
-fs::path findJar(const fs::path& directory);
+using tuff::vkc::findJar;
 inline bool isLowRes(const fs::path& jar) { return jar.filename() == L"fallback-4x4.zip"; }
-fs::path moduleDirectory(HMODULE module);
+using tuff::vkc::moduleDirectory;
 int formatIndex(const fs::path& path);
 
 struct Image {
@@ -46,7 +48,17 @@ class Session {
   Image request(IStream* input, int format, const fs::path& path, const fs::path& jar, bool refresh, bool scan);
 };
 
-// The loading screen and the upload worker share a read-only cache lookup.
+// Sample the exact same byte ranges as Explorer during the loader's only read.
+struct OpenKey final : tuff::vkc::SourceObserver {
+  static constexpr uint64_t chunk=64*1024;
+  fs::path path,jar;
+  uint64_t length=0,offset=0;
+  FILETIME stamp{};
+  std::vector<uint8_t> bytes;
+  OpenKey(const fs::path&,const fs::path&);
+  void consume(const uint8_t*,size_t) noexcept override;
+  void saveFrame(std::vector<uint8_t> pixels,unsigned w,unsigned h) const;
+};
+
 Image lookup(const fs::path& path, const fs::path& jar);
-void publishOpened(const fs::path& path, const Image& entry, const uint8_t* rgba);
 } // namespace thumb

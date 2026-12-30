@@ -55,7 +55,7 @@ struct SchematicEntity {
   // Block display / falling block / minecart custom display
   std::string blockStateName;
   std::optional<int32_t> cartDisplayOffset;
-  std::vector<std::pair<std::string,std::string>> cartDisplayProperties;
+  std::vector<std::pair<std::string,std::string>> blockStateProperties;
   bool cartHasFuel = false;
   std::array<float, 16> displayTransform{};
   bool hasDisplayTransform = false;
@@ -170,6 +170,14 @@ struct EntityTextureAtlas {
   std::vector<uint8_t> rgbaLayers; // layerCount * width * height * 4
 };
 
+// Grid-local affine box. Keeping the centre separate from the inverse
+// avoids subtracting large scaled translations for very thin displays.
+struct TranslucentDisplay {
+  std::array<float,3> lo, hi, center;
+  std::array<float,9> inverse;
+  uint32_t state;
+};
+
 // Complete GPU-ready instanced entity scene.
 struct EntityRenderScene {
   // Double-precision world origin subtracted from each placement
@@ -181,19 +189,34 @@ struct EntityRenderScene {
   std::vector<EntityVertex> vertices;
   std::vector<uint32_t> indices;
   std::vector<EntityMeshTemplate> templates;
+  std::vector<TranslucentDisplay> displays;
+  // The tail of the same instance stream contains translucent entity parts.
+  // Keep their centres on the CPU to sort without duplicating GPU styles.
+  struct AlphaPart {
+    float x,y,z;
+    uint32_t templateId;
+  };
+  std::vector<AlphaPart> alphaParts;
+  uint32_t firstAlpha = 0;
+  uint32_t stencilLayers = 0; // Safe sample cutoff, or zero for general alpha blending.
+  // For a stack of parallel sheets, centre depth along the camera's view
+  // direction is not a valid ordering if the sheets are laterally offset.
+  std::array<double,3> alphaPlaneNormal{};
   EntityInstanceStream instances;
   std::vector<EntityDrawBatch> batches;
   EntityTextureAtlas texAtlas;
 
   // Entities | fixed block details | signs. The middle range stays visible
   // regardless of the two independent UI toggles.
+  bool useEntityBvh = false;
+  bool entityHardwareRT = false;
   uint32_t blockBatchCount = 0;
   uint32_t entityBatchCount = 0;
   uint32_t signCount = 0;
   uint32_t parsedEntityCount = 0;
   double buildMs = 0.0;
 
-  bool empty() const noexcept { return instances.empty() || batches.empty(); }
+  bool empty() const noexcept { return instances.empty() || (batches.empty() && alphaParts.empty()); }
 
   void clearCpuData() {
     std::vector<EntityVertex>().swap(vertices);

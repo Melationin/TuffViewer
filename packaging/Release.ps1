@@ -25,13 +25,19 @@ foreach($withOidn in @($true,$false)){
   $files+=@($portableName,$setupName)
   cmake -S $src -B $editionBuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc "-DTUFF_WITH_OIDN=$withOidn"
   if($LASTEXITCODE){throw 'CMake configure failed'}
-  cmake --build $editionBuild --target tuff_viewer TuffThumb TuffThumbnail MaterialSetup --parallel $Jobs
+  cmake --build $editionBuild --target tuff_viewer tuff_dda_render TuffThumb TuffThumbnail MaterialSetup --parallel $Jobs
   if($LASTEXITCODE){throw 'Build failed'}
   cmake --install $editionBuild --prefix $payload --component Viewer
   if($LASTEXITCODE){throw 'Staging failed'}
+  foreach ($file in 'tuff_viewer.exe','tuff_dda_render.exe','docs/Renderer.md','shaders/raymarch_parallel.comp.spv','shaders/raymarch_single.comp.spv') {
+    if (!(Test-Path -LiteralPath (Join-Path $payload $file) -PathType Leaf)) { throw "Missing $file in $edition" }
+  }
   $items=Get-ChildItem -LiteralPath $payload -Recurse -File
   $shaders=@($items | Where-Object Extension -eq '.spv')
-  if ($shaders.Count -ne (10+[int]$withOidn) -or
+  foreach ($base in 'raymarch_parallel.comp','raymarch_single.comp','dda_entities_single','dda_entities_multi','pathtrace_parallel.comp','path_query_parallel.comp') {
+    if ("display_${base}.spv" -notin $shaders.Name) { throw "Missing display shader $base" }
+  }
+  if ($shaders.Count -ne (19+[int]$withOidn) -or 'entity_query.frag.spv' -notin $shaders.Name -or 'entity_bvh.frag.spv' -notin $shaders.Name -or 'entity_glass.frag.spv' -notin $shaders.Name -or
       'dda_entities_single.spv' -notin $shaders.Name -or 'dda_entities_multi.spv' -notin $shaders.Name -or
       'pathtrace_parallel.comp.spv' -notin $shaders.Name -or 'path_query_parallel.comp.spv' -notin $shaders.Name -or
       ('path_oidn_guides.comp.spv' -in $shaders.Name) -ne $withOidn -or

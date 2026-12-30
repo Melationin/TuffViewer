@@ -12,6 +12,7 @@
 #define GLM_FORCE_RADIANS
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include "display_transform.hpp"
 
 #include <algorithm>
 #include <array>
@@ -600,6 +601,7 @@ public:
   struct BlockPartTemplate {
     uint32_t templateId = 0;
     uint32_t blockTexLayer = 0;
+    bool blend = false;
   };
 
   std::vector<BlockPartTemplate> getOrBuildBlockStateParts(uint16_t stateId, const AssetPack& assets) {
@@ -612,11 +614,12 @@ public:
     }
     const BlockRenderInfo& bi = assets.blockInfos[stateId];
     if (bi.bakedQuadCount > 0u && bi.bakedQuadOffset + bi.bakedQuadCount <= assets.bakedQuads.size()) {
-      // Group baked quads by texLayer so each texture layer becomes one instanced template
+      // Keep translucent faces separate even if a texture is shared with cutouts.
       std::unordered_map<uint32_t, std::vector<const BakedQuadGpu*>> byLayer;
       for (uint32_t qi = 0; qi < bi.bakedQuadCount; ++qi) {
         const BakedQuadGpu& q = assets.bakedQuads[bi.bakedQuadOffset + qi];
-        byLayer[q.texLayer & 0xFFFu].push_back(&q);
+        const bool blend=((q.meta>>6)&3u)==2u;
+        byLayer[(q.texLayer&0xfffu) | (blend ? 0x1000u : 0u)].push_back(&q);
       }
       for (const auto& [layer, quads] : byLayer) {
         const std::string key = "blk_" + std::to_string(stateId) + "_t" + std::to_string(layer);
@@ -632,7 +635,7 @@ public:
                        {q->uv[2][0], q->uv[2][1]}, {q->uv[3][0], q->uv[3][1]}, n);
           }
         });
-        parts.push_back({tid, layer});
+        parts.push_back({tid, layer & 0xfffu, (layer & 0x1000u)!=0});
       }
     } else {
       // Simple 6-face cube using bi.faceTex[0..2]
@@ -658,7 +661,7 @@ public:
             else if (d == 5) mb.addQuad({0.5f,0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{-0.5f,-0.5f,-0.5f},{-0.5f,0.5f,-0.5f},{0,0},{0,1},{1,1},{1,0},{0,0,-1});
           }
         });
-        parts.push_back({tid, layer});
+        parts.push_back({tid, layer, (bi.meta & 15u)==RL_TranslucentCube});
       }
     }
     blockPartsCache_.emplace(stateId, parts);
@@ -776,6 +779,11 @@ uint32_t buildSlimeTpl(TemplateLibrary& lib) {
     mb.addMcBox({0, 0, 0}, {0, 0, 0}, {-3.25f, 18, -3.5f}, {2, 2, 2}, 0.0f, 32, 0, 64, 32);
     mb.addMcBox({0, 0, 0}, {0, 0, 0}, {1.25f, 18, -3.5f}, {2, 2, 2}, 0.0f, 32, 4, 64, 32);
     mb.addMcBox({0, 0, 0}, {0, 0, 0}, {0, 21, -3.5f}, {1, 1, 1}, 0.0f, 32, 8, 64, 32);
+  });
+}
+
+uint32_t buildSlimeShellTpl(TemplateLibrary& lib) {
+  return lib.getOrBuild("slime_shell", [](MeshBuilder& mb) {
     mb.addMcBox({0, 0, 0}, {0, 0, 0}, {-4, 16, -4}, {8, 8, 8}, 0.0f, 0, 0, 64, 32);
   });
 }
@@ -1611,7 +1619,7 @@ uint64_t packBlockPosKey(int32_t x, int32_t y, int32_t z) noexcept {
 // Keep pre-interning and draw-time lookup identical. A cart carries a
 // block state even when the corresponding inventory item is a flat sprite.
 uint16_t cartDisplayState(ModelBaker& baker, const SchematicEntity& e, std::string_view id) {
-  if (!e.blockStateName.empty()) return baker.internBlockState(e.blockStateName,e.cartDisplayProperties);
+  if (!e.blockStateName.empty()) return baker.internBlockState(e.blockStateName,e.blockStateProperties);
   if (id=="hopper_minecart")
     return baker.internBlockState("minecraft:hopper",{{"facing","down"},{"enabled","true"}});
   if (id=="chest_minecart")
@@ -1676,7 +1684,7 @@ void preInternEntityBlockStates(const std::vector<SchematicEntity>& entities, Mo
     } else if (shortId == "item" || shortId == "item_display") {
       tryInternItemBlock(e.itemId);
     } else if (shortId == "block_display" || shortId == "falling_block") {
-      if (!e.blockStateName.empty()) baker.internBlockState(e.blockStateName, {});
+      if (!e.blockStateName.empty()) baker.internBlockState(e.blockStateName, e.blockStateProperties);
     } else if (shortId == "tnt") {
       baker.internBlockState("minecraft:tnt", {});
     } else if (shortId.ends_with("minecart")) {
@@ -1709,10 +1717,12 @@ EntityRenderScene buildEntityRenderScene(
     const AssetPack& assets,
     double originX,
     double originY,
-    double originZ, LoadProgress progress) {
+    double originZ, LoadProgress progress, bool rasterDisplays, bool entityHardwareRT) {
   progress.set(LoadProgress::Entities);
   const auto t0 = std::chrono::steady_clock::now();
   EntityRenderScene scene{};
+  scene.useEntityBvh = !rasterDisplays;
+  scene.entityHardwareRT = !rasterDisplays && entityHardwareRT;
   scene.originX = originX;
   scene.originY = originY;
   scene.originZ = originZ;
@@ -1724,7 +1734,9 @@ EntityRenderScene buildEntityRenderScene(
 
   EntityAtlasBuilder atlas(baker.jar());
   TemplateLibrary lib(scene);
-  std::vector<PendingInstance> pending;
+  std::vector<PendingInstance> pending, alpha;
+  size_t countableGlass = 0;
+  constexpr uint32_t blendFlag = 64u;
   pending.reserve(entities.size() * 2u);
 
   std::unordered_map<std::string,TexSlice> bannerCache;
@@ -1741,7 +1753,8 @@ EntityRenderScene buildEntityRenderScene(
     style.flags = flags | groupFlags;
     style.w = model[3][3];
     const auto id = palette.intern(tplId, style);
-    pending.push_back({{model[3][0],model[3][1],model[3][2],id},tplId,0});
+    auto& queue = (flags & blendFlag) ? alpha : pending;
+    queue.push_back({{model[3][0],model[3][1],model[3][2],id},tplId,0});
   };
   auto emitEntityInst = [&](uint32_t tplId, const glm::mat4& modelMat, const TexSlice& tex,
                             uint32_t tint = 0xFFFFFFFFu, uint32_t flags = 0u) {
@@ -1784,7 +1797,7 @@ EntityRenderScene buildEntityRenderScene(
       if (!parts.empty()) {
         const glm::mat4 m = xform * glm::scale(glm::mat4(1.0f), glm::vec3(itemScale));
         for (const auto& p : parts) {
-          emitBlockInst(p.templateId, m, p.blockTexLayer, 0xFFFFFFFFu, extraFlags);
+          emitBlockInst(p.templateId, m, p.blockTexLayer, 0xFFFFFFFFu, extraFlags | (p.blend ? blendFlag : 0u));
         }
         return;
       }
@@ -1833,6 +1846,44 @@ EntityRenderScene buildEntityRenderScene(
   const uint32_t birchTexLayer =
       (birchSid != 0u && birchSid < assets.blockInfos.size()) ? (assets.blockInfos[birchSid].faceTex[0] & 0xFFFu) : 0u;
   uint32_t fallbackCount = 0u;
+
+  constexpr size_t minGroupedDisplays=4096;
+  struct DeferredDisplay { const SchematicEntity* entity; uint16_t sid; size_t alphaBefore; };
+  std::vector<DeferredDisplay> deferred;
+  auto emitDisplayBox=[&](const SchematicEntity& e,uint16_t sid) {
+    const auto tr=displayTransform(e);
+    const auto mid=tr*glm::vec4(.5f,.5f,.5f,1);
+    // Accelerated camera pass for dense stacks of translucent cubes.
+    const auto inv=glm::inverse(glm::dmat3(tr));
+    const glm::dvec3 origin(e.x-16.*rmWorld.minSecX,e.y-16.*rmWorld.minSecY,e.z-16.*rmWorld.minSecZ);
+    const glm::vec3 center(origin+glm::dvec3(mid));
+    const auto half=displayExtent(tr);
+    TranslucentDisplay box{};
+    box.state=sid;
+    bool valid=true;
+    for (int i=0;i<3;++i) {
+      box.center[i]=center[i];
+      box.lo[i]=center[i]-half[i];
+      box.hi[i]=center[i]+half[i];
+      valid &= std::isfinite(box.lo[i]) && std::isfinite(box.hi[i]);
+      for (int j=0;j<3;++j) {
+        box.inverse[3*i+j]=float(inv[j][i]);
+        valid &= std::isfinite(box.inverse[3*i+j]);
+      }
+    }
+    if (valid) scene.displays.push_back(box);
+  };
+  auto emitDisplayMesh=[&](const SchematicEntity& e,uint16_t sid) {
+    const auto& info=assets.blockInfos[sid];
+    const auto tr=displayTransform(e);
+    const auto baseTrans=glm::translate(glm::mat4(1.f),glm::vec3(e.x-originX,e.y-originY,e.z-originZ));
+    const auto model=baseTrans*glm::translate(tr,glm::vec3(.5f));
+    for (const auto& part : lib.getOrBuildBlockStateParts(sid,assets)) {
+      emitBlockInst(part.templateId,model,part.blockTexLayer,0xffffffffu,part.blend ? blendFlag : 0u);
+      if (part.blend && (info.meta&15u)==RL_TranslucentCube && glm::determinant(glm::dmat3(tr))>0.)
+        ++countableGlass;
+    }
+  };
 
   size_t processed = 0;
   for (const auto& e : entities) {
@@ -1950,7 +2001,9 @@ EntityRenderScene buildEntityRenderScene(
     if (shortId == "slime") {
       const TexSlice tex = atlas.loadFromJar("assets/minecraft/textures/entity/slime/slime.png", 110, 210, 95);
       const float s = static_cast<float>(std::clamp(e.size, 0, 16) + 1);
-      emitEntityInst(buildSlimeTpl(lib), mobMat * glm::scale(glm::mat4(1.0f), glm::vec3(s)), tex, 0xFFFFFFFFu, 2u);
+      const auto model=glm::scale(mobMat,glm::vec3(s));
+      emitEntityInst(buildSlimeTpl(lib),model,tex);
+      emitEntityInst(buildSlimeShellTpl(lib),model,tex,0xffffffffu,blendFlag);
       continue;
     }
 
@@ -2104,7 +2157,7 @@ EntityRenderScene buildEntityRenderScene(
         cm=glm::rotate(cm,90.f*kDegToRad,glm::vec3(0,1,0));
         cm=glm::scale(cm,glm::vec3(.75f));
         for (const auto& part : lib.getOrBuildBlockStateParts(sid,assets))
-          emitBlockInst(part.templateId,cm,part.blockTexLayer);
+          emitBlockInst(part.templateId,cm,part.blockTexLayer,0xffffffffu,part.blend ? blendFlag : 0u);
       }
       continue;
     }
@@ -2151,22 +2204,20 @@ EntityRenderScene buildEntityRenderScene(
       continue;
     }
 
-    if (shortId == "block_display" || shortId == "falling_block" || shortId == "tnt") {
+    if (shortId == "block_display") {
+      if (e.invisible || e.blockStateName.empty()) continue;
+      const auto sid=baker.internBlockState(e.blockStateName,e.blockStateProperties);
+      if (!sid || sid>=assets.blockInfos.size()) continue;
+      const bool box=!rasterDisplays && (assets.blockInfos[sid].meta&15u)==RL_TranslucentCube;
+      if (box && !entityHardwareRT) emitDisplayBox(e,sid);
+      else if (box && entities.size()>=minGroupedDisplays) deferred.push_back({&e,sid,alpha.size()});
+      else emitDisplayMesh(e,sid);
+      continue;
+    }
+
+    if (shortId == "falling_block" || shortId == "tnt") {
       const std::string blk = (shortId == "tnt") ? "minecraft:tnt" : e.blockStateName;
-      if (!blk.empty()) {
-        glm::mat4 bm = baseTrans;
-        if (e.hasDisplayTransform) {
-          // NBT transformation is row-major 4x4; GLM is column-major
-          glm::mat4 tr(1.0f);
-          for (int r = 0; r < 4; ++r)
-            for (int c = 0; c < 4; ++c)
-              tr[c][r] = e.displayTransform[static_cast<size_t>(r * 4 + c)];
-          bm = bm * tr * glm::translate(glm::mat4(1.0f), glm::vec3(0.5f));
-        } else {
-          bm = bm * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.5f, 0.0f));
-        }
-        emitItemAt(blk, bm, 1.0f, 0u);
-      }
+      if (!blk.empty()) emitItemAt(blk,glm::translate(baseTrans,glm::vec3(0,.5f,0)),1.f,0u);
       continue;
     }
 
@@ -2525,6 +2576,22 @@ EntityRenderScene buildEntityRenderScene(
     emitEntityInst(buildFallbackBoxTpl(lib), mobMat, fbTex);
   }
 
+  // Keep all translucent meshes in a common depth order when other
+  // alpha geometry (e.g. a slime shell) shares the scene with the panes.
+  if (deferred.size()>=minGroupedDisplays && alpha.empty()) {
+    scene.displays.reserve(deferred.size());
+    for (auto& pane:deferred) emitDisplayBox(*pane.entity,pane.sid);
+  } else if (!deferred.empty()) {
+    std::vector<PendingInstance> other;
+    other.swap(alpha);
+    size_t next=0;
+    for (auto& pane:deferred) {
+      while (next<pane.alphaBefore) alpha.push_back(other[next++]);
+      emitDisplayMesh(*pane.entity,pane.sid);
+    }
+    alpha.insert(alpha.end(),other.begin()+next,other.end());
+  }
+
   // Emission order already separates entities, fixed block models and signs.
   const size_t firstBlock = pending.size();
   size_t firstSign = firstBlock;
@@ -2864,7 +2931,7 @@ EntityRenderScene buildEntityRenderScene(
   // Sparse counting sort per visibility group. Only occupied (template, layer)
   // keys need ordering. Scatter directly into the GPU array, preserving emission
   // order within equal keys and drawing all layers of a template together.
-  scene.instances.prepare(pending.size(), palette.styles);
+  scene.instances.prepare(pending.size()+alpha.size(), palette.styles);
   auto batchRange = [&](size_t begin, size_t end) {
     if (begin == end) return;
     std::unordered_map<uint64_t, uint32_t> slots;
@@ -2907,16 +2974,79 @@ EntityRenderScene buildEntityRenderScene(
   batchRange(firstBlock, firstSign);
   scene.blockBatchCount = uint32_t(scene.batches.size()) - scene.entityBatchCount;
   batchRange(firstSign, pending.size());
+  scene.firstAlpha=uint32_t(pending.size());
+  scene.alphaParts.reserve(alpha.size());
+  bool parallel=!alpha.empty();
+  glm::dvec3 normal(0.);
+  for (const auto& part:alpha) {
+    const auto& p=part.placement;
+    scene.instances.write(scene.firstAlpha+scene.alphaParts.size(),p);
+    if (parallel) {
+      // The inverse transpose maps the local face normals to world space.
+      // The longest one corresponds to the shortest distance between faces.
+      const auto& style=palette.styles[p.style];
+      glm::dmat3 linear;
+      for (int c=0;c<3;++c)
+        for (int r=0;r<3;++r) linear[c][r]=style.columns[4*c+r];
+      const auto normals=glm::transpose(glm::inverse(linear));
+      int axis=0;
+      for (int i=1;i<3;++i)
+        if (glm::length(normals[i])>glm::length(normals[axis])) axis=i;
+      const double thicknessInv=glm::length(normals[axis]);
+      const auto n=normals[axis]/thicknessInv;
+      if (scene.alphaParts.empty()) normal=n;
+      parallel=std::isfinite(thicknessInv) &&
+               thicknessInv>2.*std::max(glm::length(normals[(axis+1)%3]),glm::length(normals[(axis+2)%3])) &&
+               std::abs(glm::dot(normal,n))>1.-1e-10;
+    }
+    scene.alphaParts.push_back({p.x,p.y,p.z,part.templateId});
+  }
+
+  if (parallel) scene.alphaPlaneNormal={normal.x,normal.y,normal.z};
+
+  // Early stencil writes precede discard. Count only entry faces of ordinary
+  // glass sheets where every possible filtered texel has a positive alpha.
+  const auto& textures=assets.blockTextures;
+  if (parallel && countableGlass==alpha.size() && textures.mipLevels &&
+      textures.mips.size()==textures.mipLevels) {
+    std::vector<bool> seen(textures.layerCount);
+    uint8_t minAlpha=255;
+    for (const auto& part:alpha) {
+      const auto& style=palette.styles[part.placement.style];
+      const auto layer=style.texLayer;
+      if (layer>=seen.size() || style.tintRgba!=0xffffffffu) { minAlpha=0; break; }
+      if (seen[layer]) continue;
+      seen[layer]=true;
+      size_t w=textures.width, h=textures.height;
+      for (const auto& mip:textures.mips) {
+        const size_t bytes=4*w*h;
+        if (!bytes || mip.size()/bytes<=layer) { minAlpha=0; break; }
+        for (size_t i=layer*bytes+3;i<(layer+1)*bytes;i+=4)
+          minAlpha=std::min(minAlpha,mip[i]);
+        w=std::max<size_t>(1,w/2);
+        h=std::max<size_t>(1,h/2);
+      }
+      if (!minAlpha) break;
+    }
+    // Same residual transmittance threshold as the display ray traversal.
+    if (minAlpha) {
+      const auto layers=minAlpha==255 ? 1u :
+          uint32_t(std::ceil(std::log(.0005)/std::log1p(-double(minAlpha)/255.)));
+      if (layers<=255 && alpha.size()>=layers) scene.stencilLayers=layers;
+    }
+  }
 
   std::printf("[EntityMesher] %zu styles, %zu instance bytes including palette\n",
               palette.styles.size(), scene.instances.byteSize());
   scene.texAtlas = atlas.finalize();
   scene.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-  std::printf("[EntityMesher] Parsed %u entities + %zu signs -> %zu GPU instances, (%zu batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %u fallbacks, %.2f ms)\n",
+  std::printf("[EntityMesher] Parsed %u entities + %zu signs -> %zu GPU instances (%zu blended), %zu accelerated displays (%zu static batches, %zu templates, %u atlas layers, %zu verts, %zu indices, %u fallbacks, %.2f ms)\n",
               scene.parsedEntityCount,
               renderedSignBoardCount,
               scene.instances.size(),
+              scene.alphaParts.size(),
+              scene.displays.size(),
               scene.batches.size(),
               scene.templates.size(),
               scene.texAtlas.layerCount,

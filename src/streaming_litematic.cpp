@@ -83,7 +83,7 @@ public:
   static constexpr size_t kOutChunk = 4u * 1024u * 1024u;
 
   bool open(const std::filesystem::path& path, std::string& outErr, LoadProgress progress = {}) {
-    if (progress.percent) {
+    if (progress.percent || progress.input) {
       std::error_code ec;
       const auto bytes = std::filesystem::file_size(path, ec);
       if (!ec && bytes) {
@@ -218,6 +218,9 @@ public:
       uint8_t extra;
       readDirect(&extra, 1, true);
     }
+    // Include an unread compressed trailer in the same forward pass.
+    while (progress_.input && fetched_<fileBytes_ && refillInput()) {}
+
   }
 
   bool fitsBudget(size_t maxBytes) {
@@ -310,6 +313,7 @@ private:
     if (fileEof_) return false;
     ifs_.read(reinterpret_cast<char*>(inBuf_.data()), static_cast<std::streamsize>(inBuf_.size()));
     inAvail_ = static_cast<size_t>(ifs_.gcount());
+    if (progress_.input && inAvail_) progress_.input->consume(inBuf_.data(),inAvail_);
     fetched_ += inAvail_;
     if (inAvail_ == 0) {
       fileEof_ = true;
@@ -324,6 +328,7 @@ private:
       const size_t want = std::min(maxBytes, size_t{64u * 1024u * 1024u});
       ifs_.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(want));
       const size_t got = static_cast<size_t>(ifs_.gcount());
+      if (progress_.input && got) progress_.input->consume(dst,got);
       fetched_ += got;
       if (progress_.percent)
         progress_.fraction(LoadProgress::Decode, LoadProgress::FinishDecode, double(fetched_)/fileBytes_);

@@ -1,9 +1,15 @@
 #include "viewer_export.hpp"
+#include "display_bvh.hpp"
 #include "viewer_stats.hpp"
 #include "entity_mesher.hpp"
 #include "schematic_loader.hpp"
 #include "streaming_litematic.hpp"
 #include "texture_decode_scope.hpp"
+#include "medium_masks.hpp"
+#include "cpu_entities.hpp"
+#include "model_bounds.hpp"
+#include "texture_bounds.hpp"
+#include "section_skips.hpp"
 
 #include <objbase.h>
 #include <future>
@@ -15,6 +21,264 @@ using namespace viewer;
 
 static void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
+}
+
+static void checkCpuDetailGrid() {
+  using namespace tuff::vkc;
+  // Each combination of X/Y/Z crossings, including exact negative boundaries.
+  std::vector<EntityBvh::Prim> items;
+  for (uint32_t i=0;i<4096;++i) {
+    const glm::vec3 p=4.f*(glm::vec3(i%16,i/256,(i/16)%16)-8.f);
+    const glm::vec3 cross(i&1,(i>>1)&1,(i>>2)&1);
+    items.push_back({{p+0.5f,p+1.f+3.f*cross},i+31,10000-i});
+  }
+  auto visit=[&](auto emit) {
+    for (const auto& o:items) if (!emit(o)) return false;
+    return true;
+  };
+  CpuDetailGrid grid;
+  check(grid.build(items.size(),visit),"Dense details should select the grid");
+  check(grid.lower==glm::vec3(-32.f) && grid.dims==glm::ivec3(17),"Padded grid bounds");
+  std::vector<std::vector<CpuDetailGrid::Ref>> expected(17*17*17);
+  for (const auto& o:items) {
+    auto cell=[](glm::vec3 p){return glm::ivec3(glm::floor(p/4.f))+8;};
+    const auto lo=cell(o.bounds.lo-.001f),hi=cell(o.bounds.hi+.001f);
+    for (int y=lo.y;y<=hi.y;++y) for (int z=lo.z;z<=hi.z;++z) for (int x=lo.x;x<=hi.x;++x)
+      expected[x+17*(z+17*y)].push_back({o.id,o.ref});
+  }
+  size_t j=0;
+  for (size_t i=0;i<expected.size();++i) {
+    check(grid.starts.at(i)==j,"Incorrect grid offset");
+    for (auto it=expected[i].rbegin();it!=expected[i].rend();++it) {
+      const auto r=grid.refs.at(j++);
+      check(r.placement==it->placement && r.transform==it->transform,"Grid reference or order mismatch");
+    }
+  }
+  check(j==grid.refs.size() && grid.starts.back()==j,"Extra grid references");
+  auto fallback=[&] {
+    CpuDetailGrid rejected;
+    return !rejected.build(items.size(),visit) && rejected.starts.empty() && rejected.refs.empty();
+  };
+  items.back().bounds.hi.x+=8.f;
+  check(fallback(),"Wide bounds require BVH");
+  items.back().bounds.hi.x=50000.f;
+  check(fallback(),"Sparse scene requires BVH");
+  items.back().bounds=items.front().bounds;
+  for (size_t i=1;i<=512;++i) items[i].bounds=items.front().bounds;
+  check(fallback(),"Overfull cells require BVH");
+}
+
+static void checkCpuGridRays() {
+  using namespace tuff::vkc;
+  // A tilted board with a mirrored, non-uniform transform crosses grid cells.
+  EntityRenderScene scene;
+  scene.vertices={{{0,0,0},{0,0,1},{0,0}},{{1,0,0},{0,0,1},{1,0}},
+                  {{1,1,0},{0,0,1},{1,1}},{{0,1,0},{0,0,1},{0,1}}};
+  scene.indices={0,1,2,0,2,3};
+  scene.templates.push_back({0,0,6,"test board"});
+  scene.texAtlas={1,1,1,{255,255,255,255}};
+  EntityStyle style{};
+  style.columns[0]=-1.5f; style.columns[2]=.5f;
+  style.columns[5]=.75f; style.columns[10]=1;
+  style.w=1; style.tintRgba=0xffffffffu;
+  scene.instances.prepare(4096,{style});
+  for (uint32_t i=0;i<4096;++i)
+    scene.instances.write(i,{float(i%16)*4,float(i/256)*4,float(i/16%16)*4,0});
+  scene.batches.push_back({0,0,4096});
+  RaymarchWorldData world;
+  AssetPack assets;
+  CpuEntities entities(scene,world,assets);
+  check(!entities.fixed.signs.starts.empty(),"Expected grid for tilted boards");
+  HeadlessSnapshotConfig cfg;
+  auto shoot=[&](float u,glm::vec3 dir,float limit,bool hit) {
+    const glm::vec3 target(-1.5f*u,.375f,.5f*u);
+    std::vector<CpuEntities::Hit> hits;
+    entities.trace(target-dir,dir,cfg,{0,1,0},hits,limit);
+    check(hit ? hits.size()==1 && hits[0].instance==0 && std::abs(hits[0].t-1)<1e-5f :
+                hits.empty(),"World bounds changed a grid ray hit");
+  };
+  for (float u:{0.f,.5f,1.f}) shoot(u,{.25f,.125f,-1},2,true);
+  shoot(.5f,{0,0,-1},2,true);
+  shoot(.5f,{.25f,.125f,-1},.5f,false);
+  shoot(1.25f,{.25f,.125f,-1},2,false);
+}
+
+static void checkLocalDisplaySplits() {
+  using namespace tuff::vkc;
+  for (unsigned crossed : {0u, 7u, 14u}) {
+    std::vector<TranslucentDisplay> panes(16);
+    for (unsigned i=0;i<panes.size();++i) {
+      auto& b=panes[i];
+      b.center={0.f,0.f,float(i)};
+      b.lo={-2.f,-2.f,float(i)-.45f};
+      b.hi={ 2.f, 2.f,float(i)+.45f};
+      if (i==crossed) b.hi[2]+=.2f;
+    }
+    const auto tree=buildDisplayBvh(panes);
+    unsigned crossings=0;
+    for (size_t i=1;i<tree.size();) {
+      if (tree[i+3]==0) { i+=20; continue; }
+      if (tree[i+7]&4u) {
+        const auto right=tree[i+3];
+        check(tree[i+8+3]==0 && tree[right+3]==0,"Overlap escaped the leaf pair");
+        ++crossings;
+      }
+      i+=8;
+    }
+    check(crossings==1,"Incorrect number of crossing display splits");
+  }
+}
+
+static void checkTextureBounds() {
+  using namespace tuff::vkc;
+  for (int side : {16, 32}) {
+    std::vector<uint8_t> tile(side * side * 4);
+    check(visibleBounds(tile, side).empty(), "Empty layer");
+    auto index = [side](int x, int y) { return (y * side + x) * 4 + 3; };
+    tile[index(0, 1)] = 1;
+    tile[index(2, 4)] = 255;
+    auto b = visibleBounds(tile, side);
+    check(b.left == 0 && b.top == 1 && b.right == 3 && b.bottom == 5,
+          "Disconnected and translucent texels");
+    BakedQuadGpu q{};
+    q.uv[0][0] = q.uv[3][0] = 3.f / side;
+    q.uv[0][1] = q.uv[1][1] = 1.f / side;
+    q.uv[2][1] = q.uv[3][1] = 5.f / side;
+    std::vector<BakedQuadGpu> quads{q};
+    std::vector<std::vector<uint8_t>> layers{tile};
+    trimBlockTextures(layers, quads, {}, 1);
+    int x = (side - 3) / 2, y = (side - 4) / 2;
+    check(quads[0].uv[0][0] * side == x + 3 && quads[0].uv[2][0] * side == x &&
+          quads[0].uv[0][1] * side == y && quads[0].uv[2][1] * side == y + 4,
+          "Preserve reversed UVs and texel scale");
+    check(layers[0][index(0, 0)] == 1 && layers[0][index(side-1, side-1)] == 255 &&
+          layers[0][index(x+1, y+1)] == 0, "Edge padding and transparent hole");
+    layers[0] = tile;
+    quads = {q, q};
+    quads[1].uv[0][0] = quads[1].uv[0][1] = 1;
+    trimBlockTextures(layers, quads, {}, 1);
+    check(layers[0] == tile && quads[0].uv[0][0] == q.uv[0][0], "Shared silhouette");
+    quads = {q};
+    trimBlockTextures(layers, quads, {BlockRenderInfo{}}, 1);
+    check(layers[0] == tile, "Shared cube layer");
+    trimBlockTextures(layers, quads, {}, 0);
+    check(layers[0] == tile, "Fluid layer");
+  }
+}
+
+static void checkSectionSkips() {
+  using namespace tuff::vkc;
+  RaymarchWorldData w;
+  w.dimSecX=35; w.dimSecY=19; w.dimSecZ=17;
+  w.sectionGrid.resize(35*19*17);
+  w.sectionGrid[0]=-2; // Uniform sections also block both skip levels.
+  w.sectionGrid.back()=1;
+  const auto masks=buildSectionSkips(w);
+  check(masks.size()==9*5*5 && useSectionSkips(masks), "Partial macro grid");
+  for (int y=0;y<5;++y) for (int z=0;z<5;++z) for (int x=0;x<9;++x) {
+    const bool first=x==0 && y==0 && z==0;
+    const bool last=x==8 && y==4 && z==4;
+    const int expected=(first || last) ? 0 : (x<4 && y<4 && z<4 ? 3 : 15);
+    check(masks[x+9*(z+5*y)]==expected, "Incorrect 64/256 occupancy");
+  }
+  check(!useSectionSkips({0,0,3}) && useSectionSkips({0,3}) &&
+        useSectionSkips({0,0,15}), "DDA sparse scene selection");
+}
+
+static void checkModelBounds() {
+  using namespace tuff::vkc;
+  BakedQuadGpu planes[65]{};
+  check(!bakeAxisPlanes(nullptr,0) && !bakeAxisPlanes(planes,1), "Empty or degenerate axis model");
+  for (int i=0; i<65; ++i) {
+    const int axis = i%3;
+    auto& f = planes[i];
+    f.meta = 0xabcd0807u;
+    f.pos[1][(axis+1)%3] = f.pos[2][(axis+1)%3] = 1.f;
+    f.pos[3][(axis+2)%3] = f.pos[2][(axis+2)%3] = axis==1 ? -.5f : .5f;
+  }
+  for (uint32_t count : {1u,3u,4u,32u,33u,64u,65u}) {
+    bakeModelBounds(planes,count);
+    const auto lo = planes[0].boundsMin, hi = planes[0].boundsMax;
+    check(bakeAxisPlanes(planes,count), "Axis-aligned model rejected");
+    check(planes[0].boundsMin==lo && planes[0].boundsMax==hi,"Overwritten model bounds");
+    for (uint32_t i=0; i<count; ++i) {
+      check(planes[i].meta==(0xabcd0807u | ((i%3)<<12)), "Wrong plane axis or overwritten material");
+      auto upload = planes[i];
+      packAxisPlane(upload);
+      for (unsigned n=0; n<3; ++n)
+        check(upload.pos[2][n]==(n==i%3 ? (n==1 ? -.5f : .5f) : 0.f), "Signed plane area");
+    }
+    if (count<4 || count>64) continue;
+    for (unsigned i=0;i<((count+31)/32)*32;++i) {
+      for (unsigned axis=0;axis<3;++axis) {
+        const auto& f = planes[1+3*(i/32)+axis];
+        const auto bit = 1u << (i%32);
+        const bool present = i<count && (i%3)==axis;
+        check(bool(f.boundsMin & bit)==(present && axis!=1) &&
+              bool(f.boundsMax & bit)==(present && axis==1),
+              "Incorrect axis face mask or overwritten material");
+      }
+    }
+  }
+  planes[2].pos[1][2] = planes[2].pos[2][2] = .000001f;
+  check(!bakeAxisPlanes(planes,3), "Mixed model must use general intersection");
+  BakedQuadGpu rotated{};
+  rotated.pos[1][0]=.5f; rotated.pos[1][1]=.5f;
+  rotated.pos[2][1]=1.f;
+  rotated.pos[3][0]=-.5f; rotated.pos[3][1]=.5f;
+  check(bakeAxisPlanes(&rotated,1) && ((rotated.meta>>12)&3u)==2,
+        "In-plane rotation must keep the geometric plane");
+  packAxisPlane(rotated);
+  check(rotated.pos[2][2]==.5f, "In-plane rotation changed area");
+  BakedQuadGpu faces[2]{};
+  faces[0].pos[0][1] = -.03f;
+  faces[0].pos[1][1] = .31f;
+  faces[0].pos[3][1] = .38f;
+  bakeModelBounds(faces, 1);
+  check(((faces[0].boundsMin >> 10) & 1023u) == 508 &&
+        ((faces[0].boundsMax >> 10) & 1023u) == 605,
+        "DDA bounds must include the implied corner and round outwards");
+  faces[1].pos[1][2] = 1.5f;
+  bakeModelBounds(faces, 2);
+  check((faces[0].boundsMax >> 20) == 704, "DDA bounds must include every face");
+  faces[1].pos[1][0] = 5.f;
+  bakeModelBounds(faces, 2);
+  check(!(faces[0].boundsMin | faces[0].boundsMax), "Out-of-range models must bypass bounds");
+  faces[1].pos[1][0] = std::numeric_limits<float>::quiet_NaN();
+  bakeModelBounds(faces, 2);
+  check(!(faces[0].boundsMin | faces[0].boundsMax), "Invalid bound must bypass early rejection");
+  bakeModelBounds(nullptr, 0);
+}
+
+static void checkMediumMasks() {
+  using namespace tuff::vkc;
+  RaymarchWorldData world;
+  world.dimSecX = 2; world.dimSecY = world.dimSecZ = 1;
+  world.sectionGrid = {1, -2}; // Packed water against a uniform section.
+  world.brickMeta = {{~0u, ~0u, 0, 4}};
+  world.brickVoxels.resize(2048, 0x00010001);
+  std::vector<BlockRenderInfo> blocks(6);
+  blocks[1].meta = blocks[2].meta = RL_Water;
+  blocks[1].fluidData = 8u << 12;
+  blocks[2].fluidData = 2u << 12;
+  blocks[3] = blocks[1];
+  blocks[3].fluidData |= 1u << 16;
+  blocks[4].meta = blocks[5].meta = packBlockMeta(RL_TranslucentCube,false,true,TM_None)
+                                    | kBlockFlagStainedGlass;
+  auto masks = buildMediumMasks(world,blocks);
+  const uint64_t core = uint64_t(1) << 23; // (3,1,1) touches +X.
+  check(masks.size()==2 && (masks[0].water & core) && (masks[1].water & (core>>3))
+        && !(masks[0].water & 1), "Water halo across section boundary");
+  world.sectionGrid[1] = -3;
+  check(buildMediumMasks(world,blocks)[0].water & core, "Covered flowing water");
+  for (int entry : {0,-4}) {
+    world.sectionGrid[1] = entry;
+    check(!(buildMediumMasks(world,blocks)[0].water & core), "Water surface or lava boundary skipped");
+  }
+  world.brickVoxels.assign(2048, 0x00040004);
+  world.brickVoxels.back() = 0x00050004;
+  masks = buildMediumMasks(world,blocks);
+  check(masks[0].glass == (~uint64_t(0) >> 1) && !masks[0].water, "Mixed glass colors skipped");
 }
 
 // Inspect the actual SSBO layout, including the offset consumed by the vertex shader.
@@ -62,6 +326,57 @@ static void testInstanceStream() {
   check(rejected, "Overflowing style table accepted");
 }
 
+static void testAssetCache(const std::filesystem::path& dir) {
+  using namespace tuff::vkc;
+  const auto first = dir / "variant_4.zip";
+  const auto second = dir / "variant_12.zip";
+  JarArchive jar;
+  const std::string state = "assets/minecraft/blockstates/redstone_wire.json";
+  const std::string model = "assets/minecraft/models/block/cache_wire.json";
+  std::string text;
+  check(!jar.open(dir / "variant_invalid.zip") || !jar.readEntryText(state, text),
+        "Out-of-bounds local ZIP header accepted");
+  check(jar.open(first), "Missing asset cache fixtures");
+  auto read = [&](const std::string& key) {
+    std::string data;
+    for (int i=0; i<64; ++i)
+      check(jar.readEntryText(key, data) && data.find("cache_wire")!=std::string::npos,
+            "Concurrent mapped ZIP reads");
+  };
+  auto reader = std::async(std::launch::async, read, model);
+  read(state);
+  reader.get();
+  check(!jar.open({}) && !jar.isOpen() && !jar.readEntryText(model, text),
+        "Failed reopen exposed the old mapping");
+
+  ModelBaker baker;
+  auto sample = [&] {
+    auto wire = [&](const char* power, const char* arm) {
+      return baker.internBlockState("redstone_wire", {{"power",power},{"east",arm}});
+    };
+    const auto a=wire("0","none"), b=wire("15","none"), c=wire("0","side");
+    check(a!=c, "Shared mesh collapsed distinct states");
+    auto pack=baker.finalizeAssetPack();
+    auto face = [&](uint16_t id) {
+      const auto& info=pack.blockInfos.at(id);
+      check(info.bakedQuadCount==1, "Missing wire geometry");
+      return pack.bakedQuads.at(info.bakedQuadOffset);
+    };
+    const auto qa=face(a), qb=face(b), qc=face(c);
+    check((qa.meta>>16)!=(qb.meta>>16), "Variant cache ignored redstone tint");
+    check(!std::memcmp(&qa,&qc,sizeof(qa)), "Repeated variant changed the baked face");
+    check(qa.texLayer<pack.blockTextures.layerCount, "Stale texture layer");
+    return qa;
+  };
+  check(baker.init(first,{}), "First ZIP");
+  const auto original=sample();
+  baker.resetForNewWorld();
+  baker.internBlockState("extra_cache_layer");
+  check(sample().texLayer!=original.texLayer, "Variant survived an atlas reset");
+  check(baker.init(second,{}), "Second ZIP");
+  check(sample().pos[0][1]!=original.pos[0][1], "Variant survived a pack change");
+}
+
 static void testTextureScope(const std::filesystem::path& jarPath) {
   using namespace tuff::vkc;
   JarArchive jar;
@@ -104,6 +419,11 @@ static void testTextureScope(const std::filesystem::path& jarPath) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
+  checkCpuDetailGrid();
+  checkCpuGridRays();
+  checkTextureBounds();
+  checkModelBounds();
+  checkSectionSkips();
   Camera cam;
   cam.pose.yaw = -Camera::pi / 2;
   cam.pose.pitch = 1;
@@ -145,6 +465,11 @@ int wmain(int argc, wchar_t** argv) try {
   dda::RenderOptions opts;
   opts.schematicPath = argv[1];
   if (argc > 2) opts.clientJarPath = argv[2];
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--asset-cache") {
+    testAssetCache(opts.schematicPath.parent_path());
+    std::puts("PASS mapped ZIP, variant tint, atlas reset and resource reload");
+    return 0;
+  }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--texture-scope") {
     testTextureScope(opts.clientJarPath);
     std::puts("PASS standalone, nested, STA and concurrent texture decoding");
@@ -163,15 +488,26 @@ int wmain(int argc, wchar_t** argv) try {
     }
     session.finishLoad();
     check(session.loadPercent.load() == 100, "Incomplete loading progress");
-    auto image = thumb::lookup(opts.schematicPath, opts.clientJarPath);
-    check(image.hit && image.rgba.size()==thumb::size*thumb::size*4, "no thumbnail after opening");
-    auto before = std::filesystem::last_write_time(image.png);
-    session.scene->cacheThumbnail(image);
-    check(before == std::filesystem::last_write_time(image.png), "cache hit rewrote PNG");
-    auto& projection = *session.scene;
+    auto& projection=*session.scene;
+    check(!session.afterPresent(),"Loading screen scheduled a thumbnail");
     Quality quality;
-    projection.fitVisible(cam, 16./9, quality);
-    check(projection.draw(cam, 640, 360, false, quality) != nullptr, "first frame after thumbnail");
+    projection.fitVisible(cam,16./9,quality);
+    const auto* shown=projection.draw(cam,640,360,false,quality);
+    check(shown && !projection.firstFrame.empty(),"Missing first preview");
+    bool clear=false,solid=false;
+    for (size_t i=3;i<projection.firstFrame.size();i+=4) {
+      check(shown[i]==255,"Uncomposited sky");
+      clear |= projection.firstFrame[i]==0;
+      solid |= projection.firstFrame[i]!=0;
+    }
+    check(clear && solid,"Invalid transparent foreground");
+    check(thumb::lookup(opts.schematicPath,opts.clientJarPath).hit==hit,"Thumbnail before present");
+    projection.previewUploaded=true;
+    check(session.afterPresent(),"Cannot schedule background thumbnail");
+    check(!session.afterPresent(),"Duplicate thumbnail worker");
+    session.thumbnails.front().get();
+    auto image=thumb::lookup(opts.schematicPath,opts.clientJarPath);
+    check(image.hit && image.rgba.size()==thumb::size*thumb::size*4,"Missing background thumbnail");
     std::cout << (hit ? "cache hit  " : "generated  ") << tuff::vkc::utf8FromWide(image.png.wstring()) << "\n";
     return 0;
   }
@@ -213,9 +549,8 @@ int wmain(int argc, wchar_t** argv) try {
       check(inst.texLayer < ((inst.flags&4u) ? parsed.assets.blockTextures.layerCount : details.texAtlas.layerCount),
             "Invalid instance texture");
     }
-    std::printf("Size %dx%dx%d, triangles %llu, largest batch %llu, animated layers %zu %zu %zu %zu\n",
-      result.sizeX,result.sizeY,result.sizeZ,triangles,largest,parsed.assets.fluidFrames[0].size(),
-      parsed.assets.fluidFrames[1].size(),parsed.assets.fluidFrames[2].size(),parsed.assets.fluidFrames[3].size());
+    std::printf("Size %dx%dx%d, triangles %llu, largest batch %llu, atlas layers %u\n",
+      result.sizeX,result.sizeY,result.sizeZ,triangles,largest,parsed.assets.blockTextures.layerCount);
     return 0;
   }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--recover") {
@@ -277,7 +612,7 @@ int wmain(int argc, wchar_t** argv) try {
       verify(full);
       verify(meta);
     }
-    auto assets = baker.finalizeAssetPack(true);
+    auto assets = baker.finalizeAssetPack();
     const auto mesh = buildEntityRenderScene(meta.entities, {}, RaymarchWorldData{}, baker, assets, 0, 0, 0);
     unsigned seen = 0;
     for (size_t n = 0; n < mesh.instances.size(); ++n) {
@@ -297,7 +632,9 @@ int wmain(int argc, wchar_t** argv) try {
     std::puts("PASS both region loaders, reversed axes, sign anchor and four painting directions");
     return 0;
   }
-  if (argc > 3 && std::wstring_view(argv[3]) == L"--block-entities") {
+  if (argc > 3 && (std::wstring_view(argv[3]) == L"--block-entities" ||
+                   std::wstring_view(argv[3]) == L"--block-entities-cpu")) {
+    if (std::wstring_view(argv[3]) == L"--block-entities-cpu") opts.backend=dda::Backend::Cpu;
     using namespace tuff::vkc;
     ModelBaker baker;
     check(baker.init(opts.clientJarPath, {}), "Cannot open test assets");
@@ -324,6 +661,15 @@ int wmain(int argc, wchar_t** argv) try {
     check(baker.potSidesBaked(pot) && baker.blockInfoOf(pot).bakedQuadCount==4 &&
           (baker.blockInfoOf(pot).meta & kBlockFlagWaterlogged), "Missing plain pot sides or water");
     const auto pack = baker.finalizeAssetPack();
+    check(pack.blockInfos[wet].meta & kBlockFlagAxisModel, "Waterlogged conduit missed axis path");
+    check(pack.blockInfos[wet].meta & kBlockFlagWaterlogged, "Axis tag overwrote water");
+    check(pack.bakedQuads[pack.blockInfos[wet].bakedQuadOffset].boundsMin != 0,
+          "Missing bounds for late-bound detail model");
+    const auto repeated = baker.finalizeAssetPack();
+    check(pack.bakedQuads.size() == repeated.bakedQuads.size() &&
+          std::memcmp(pack.bakedQuads.data(), repeated.bakedQuads.data(),
+                      pack.bakedQuads.size()*sizeof(BakedQuadGpu)) == 0 &&
+          pack.blockTextures.mips == repeated.blockTextures.mips, "Cumulative texture repack");
     for (uint32_t sid=0; sid<pack.blockInfos.size(); ++sid) {
       if (!baker.detailBaked(sid) && !baker.potSidesBaked(sid)) continue;
       const auto& info = pack.blockInfos[sid];
@@ -354,7 +700,7 @@ int wmain(int argc, wchar_t** argv) try {
         tuff::vkc::HeadlessSnapshotStats stats;
         const uint8_t* pixels = nullptr;
         std::string error;
-        if (!scene.gpu.draw(frame, view, stats, error, &pixels)) renderFailure(error);
+        if (!scene.drawFrame(frame, view, stats, error, &pixels)) renderFailure(error);
         return Image(pixels, pixels + 640 * 360 * 4);
       };
       auto image = draw();
@@ -366,6 +712,7 @@ int wmain(int argc, wchar_t** argv) try {
     };
     check(render("chestsouth") != render("trapped_chestsouth"), "trap missing from front");
     check(render("chestnorth") == render("trapped_chestnorth"), "trap on rear face");
+    check(render("glass_cart")!=render("cart"),"Missing translucent minecart load");
     const auto hopper = render("hopper");
     check(hopper == render("custom"), "hopper cart must display the default block at offset 1");
     check(hopper != render("cart") && hopper != render("raised"), "missing cart load or offset");
@@ -385,10 +732,143 @@ int wmain(int argc, wchar_t** argv) try {
     const auto signA = render("sign_AAAA"), signB = render("sign_BBBB");
     check(changed(signA, signB, 2) == 0 && changed(signA, signB, 5) > 0,
           "Signs sharing a block state must retain their own text");
+    if (opts.backend==dda::Backend::Cpu) {
+      const auto few=render("sign_few");
+      check(few!=signB, "Missing rotated sign in CPU grid fixture");
+      check(few==render("sign_spaced"), "CPU detail grid differs from the sign BVH");
+      check(few==render("sign_many"), "Packed sign fallback changed visible geometry");
+    }
     std::puts("PASS chest UV, minecart block and offset, fixed models, patterns and visibility");
     return 0;
   }
-  if (argc > 3 && std::wstring_view(argv[3]) == L"--occlusion") {
+  if (argc > 3 && (std::wstring_view(argv[3]) == L"--displays" ||
+                   std::wstring_view(argv[3]) == L"--displays-rt")) {
+    checkLocalDisplaySplits();
+    const bool hardware=std::wstring_view(argv[3]) == L"--displays-rt";
+    const auto dir=opts.schematicPath.parent_path();
+    cam.fov=34;
+    Quality q;
+    q.background=Quality::Transparent;
+    auto sample=[&](const std::string& name) {
+      opts.schematicPath=dir/("display_"+name+".nbt");
+      Projection scene(opts);
+      auto center=[&](bool visible) {
+        q.entities=visible;
+        auto pixel=scene.draw(cam,321,181,false,q,false)+(90*321+160)*4;
+        return std::array<int,4>{pixel[0],pixel[1],pixel[2],pixel[3]};
+      };
+      auto pixel=center(true);
+      if (opts.entityHardwareRT) check(scene.stats.entityHardwareRT,"Display bypassed Ray Query");
+      if (opts.rasterDisplays && name=="matrix")
+        check(scene.stats.entityTriangles==12,"Raster test bypassed instanced draw");
+      auto off=center(false);
+      if (name=="wall" || name=="stack_wall") check(pixel==off && off[3]==255,"Display should be behind opaque wall");
+      else check(off[3]==0,"Display ignored visibility toggle");
+      return pixel;
+    };
+    for (bool raster : {false,true}) {
+      if (hardware && raster) continue;
+      cam.pose={-4,2.46,3.07,0,0};
+      opts.rasterDisplays=raster;
+      opts.entityHardwareRT=hardware;
+      auto single=sample("matrix");
+      check(single[0]>single[1] && single[3]>0 && single[3]<255,"Missing translucent display");
+      check(single==sample("compound"),"Display quaternion order or scale");
+      auto pair=sample("pair");
+      check(std::abs(pair[3]-(255-(255-single[3])*(255-single[3])/255.))<1.5,"Display alpha composition");
+      check(pair==sample("overlap"),"Overlapping display traversal");
+      sample("wall");
+      auto checkLocal=[&](const char* reference) {
+        const auto expected=sample(reference);
+        check(sample("local")==expected && sample("local_shuffled")==expected,
+              "Overlapping subtree changed colour order or lost pending siblings");
+      };
+      if (!raster) checkLocal("local_reference");
+      auto stack=sample("stack");
+      check(stack[3]>=253 && stack[0]>stack[1],"Missing near layers in glass stack");
+      sample("stack_wall");
+      auto sparse=sample("sparse");
+      for (int i=0;i<4;++i) check(std::abs(sparse[i]-single[i])<=3,"Sparse glass alpha or colour");
+      auto colors=sample("colors");
+      check(colors==sample("colors_reverse"),"Glass sorted in file order");
+      auto opaque=sample("opaque");
+      check(opaque==sample("stack_hidden"),"Glass stack visible behind opaque entity");
+      check(opaque==sample("hidden"),"Glass visible behind opaque entity");
+      auto mixed=sample("mixed");
+      check(mixed[3]==255 && mixed!=opaque,"Glass missing in front of opaque entity");
+      cam.pose={8,2.46,3.07,Camera::pi,0};
+      if (!raster) checkLocal("local_back");
+      auto back=sample("stack");
+      check(back[3]>=253 && back[0]<stack[0] && back[2]>stack[2],"Reversed glass stack order");
+      auto reverse=sample("colors");
+      check(reverse==sample("colors_reverse") && reverse[0]<colors[0] && reverse[2]>colors[2],
+            "Glass order did not follow camera");
+      // The second sheet is farther along X but nearer when sorting by
+      // projected centre alone. Both centre rays sample flat interior texels.
+      cam.pose={-4,2.46,-.5,float(std::atan(.5)),0};
+      auto shifted=sample("shifted");
+      auto aligned=sample("aligned");
+      check(shifted==aligned,"Lateral shift changed parallel glass order");
+    }
+    std::puts("PASS display transforms, raster and accelerated alpha, order and depth");
+    return 0;
+  }
+  if (argc > 3 && (std::wstring_view(argv[3]) == L"--entity-rays" ||
+                   std::wstring_view(argv[3]) == L"--entity-rt")) {
+    const bool hardware=std::wstring_view(argv[3]) == L"--entity-rt";
+    const auto dir=opts.schematicPath.parent_path();
+    check(opts.rasterDisplays,"Entity rasterization is the default");
+    using Image=std::vector<uint8_t>;
+    Quality q;
+    q.background=Quality::Transparent;
+    auto compare=[&](const char* file, auto pose, bool tagged) {
+      opts.schematicPath=dir/file;
+      cam.pose=pose;
+      Image reference;
+      for (bool raster : {true,false}) {
+        opts.rasterDisplays=raster;
+        opts.entityHardwareRT=hardware && !raster;
+        Projection scene(opts);
+        check(!scene.entityRasterFallback,"Unexpected software BVH fallback");
+        auto draw=[&](bool visible) {
+          q.entities=visible;
+          auto* p=scene.draw(cam,800,500,false,q,false);
+          return Image(p,p+800*500*4);
+        };
+        auto frame=draw(true);
+        check(scene.stats.entityHardwareRT==opts.entityHardwareRT,"Unexpected entity hardware mode");
+        check((scene.stats.entityBvhInstances!=0)==!raster,"Entity BVH was bypassed");
+        if (!tagged) check((scene.stats.entityTriangles>0)==raster,"Duplicate raster draw");
+        check(!scene.stats.reusedEntities && frame!=draw(false),"Visibility or stale cache");
+        check(scene.stats.entityBvhInstances==0,"Hidden entity BVH still active");
+        check(draw(true)==frame,"Visibility toggle changed image");
+        if (raster) { reference=std::move(frame); continue; }
+        size_t coverage=0, different=0;
+        for (size_t i=0;i<frame.size();i+=4) {
+          if (reference[i+3]) ++coverage;
+          if (std::abs(int(frame[i+3])-reference[i+3])>48 ||
+              (frame[i+3] && reference[i+3] &&
+               std::max({std::abs(int(frame[i])-reference[i]),std::abs(int(frame[i+1])-reference[i+1]),
+                         std::abs(int(frame[i+2])-reference[i+2])})>40)) ++different;
+        }
+        std::printf("BVH %s: %zu of %zu covered pixels differ beyond tolerance\n",file,different,coverage);
+        check(coverage>500 && different<coverage/40+30,"Entity silhouette or material mismatch");
+      }
+    };
+    using Pose=decltype(cam.pose);
+    compare("ray_mobs.nbt",Pose{10.7696,3.1428,5.07655,-2.35619f,-.471239f},false);
+    compare("be_glass_cart.nbt",Pose{10.5228,4.19768,9.76681,-2.35619f,-.471239f},false);
+    compare("mixed.nbt",Pose{5.35186,2.59232,3.95848,-2.35619f,-.471239f},true);
+    std::puts("PASS ordinary and translucent entity BVH, materials, signs and visibility");
+    return 0;
+  }
+  if (argc > 3 && (std::wstring_view(argv[3]) == L"--occlusion" ||
+                   std::wstring_view(argv[3]) == L"--occlusion-cpu" ||
+                   std::wstring_view(argv[3]) == L"--occlusion-bvh" ||
+                   std::wstring_view(argv[3]) == L"--occlusion-rt")) {
+    if (std::wstring_view(argv[3])==L"--occlusion-cpu") opts.backend=dda::Backend::Cpu;
+    opts.entityHardwareRT=std::wstring_view(argv[3])==L"--occlusion-rt";
+    opts.rasterDisplays=std::wstring_view(argv[3])==L"--occlusion";
     // Use 26.1 assets. The fallback pack may not include both glass colors.
     const auto dir=opts.schematicPath.parent_path();
     cam.pose={-4,1.52,3.5,0,0};
@@ -409,7 +889,10 @@ int wmain(int argc, wchar_t** argv) try {
           tuff::vkc::HeadlessSnapshotStats stats;
           const uint8_t* pixels=nullptr;
           std::string error;
-          if (!scene.gpu.draw(frame,view,stats,error,&pixels)) renderFailure(error);
+          if (!scene.drawFrame(frame,view,stats,error,&pixels)) renderFailure(error);
+          check(stats.entityHardwareRT==(opts.entityHardwareRT && frame.showEntities),"Wrong occlusion RT mode");
+          if (!scene.onCpu() && !opts.rasterDisplays && frame.showEntities)
+            check(stats.entityBvhInstances>0,"Occlusion test bypassed the BVH");
           return Image(pixels,pixels+640*360*4);
         };
         frames.push_back(draw());
@@ -440,12 +923,108 @@ int wmain(int argc, wchar_t** argv) try {
     std::puts("PASS glass, water and opaque wall, perspective/ortho, 1/4/16 spp");
     return 0;
   }
+  if (argc>3 && std::wstring_view(argv[3])==L"--display-groups") {
+    const auto dir=opts.schematicPath.parent_path();
+    opts.rasterDisplays=false;
+    Quality q;
+    q.background=Quality::Transparent;
+    q.denoise=false;
+    cam.fov=34;
+    for (bool opaque : {false,true}) {
+      opts.schematicPath=dir/(opaque ? "display_groups_opaque.nbt" : "display_groups.nbt");
+      opts.entityHardwareRT=false;
+      Projection reference(opts);
+      opts.entityHardwareRT=true;
+      Projection query(opts);
+      check(query.stats.displayRayGroups==2,"Did not build two disjoint groups");
+      q.motionAA=true;
+      std::array<int,3> forward{};
+      for (int mode=0;mode<6;++mode) {
+        cam.pose={-4,2.46,3.07,0,0};
+        if (mode==1) cam.pose={8,2.46,3.07,Camera::pi,0};
+        q.rayTracing=mode==3 || mode==4;
+        q.hardwareRT=mode==4;
+        q.entities=mode!=5;
+        auto render=[&](Projection& p) {
+          auto* rgba=p.draw(cam,321,181,mode==2,q,false);
+          if (mode!=2 && !q.rayTracing && q.entities && !opaque) {
+            auto* pixel=rgba+(90*321+160)*4;
+            check(pixel[3]>140 && pixel[3]<200,"Missing contribution from second group");
+            // Pink also contains blue. Compare each channel against the
+            // reversed view rather than assuming which channel dominates.
+            std::printf("group view %d RGBA %d %d %d %d\n",mode,pixel[0],pixel[1],pixel[2],pixel[3]);
+            if (mode==0) forward={pixel[0],pixel[1],pixel[2]};
+            else check(pixel[0]<forward[0] && pixel[2]>forward[2],"Wrong display group order");
+          }
+          return std::vector<uint8_t>(rgba,rgba+size_t(p.cfg.width)*p.cfg.height*4);
+        };
+        auto sw=render(reference);
+        auto rt=render(query);
+        check(query.stats.displayRayGroups==(q.entities ? 2u : 0u),"Wrong display RT state");
+        check(sw==rt,"Display group colour, depth or visibility mismatch");
+      }
+    }
+    std::puts("PASS grouped displays, reverse view, visibility, opaque entities, DDA and path tracing");
+    return 0;
+  }
+  if (argc>3 && std::wstring_view(argv[3])==L"--rt-both") {
+    opts.rasterDisplays=false;
+    opts.entityHardwareRT=true;
+    Projection both(opts);
+    cam.fit(both.bounds,16.0/9);
+    Quality q;
+    q.denoise=false;
+    bool prepared=false;
+    for (bool blocks : {false,true,false}) {
+      prepared |= blocks;
+      q.rayTracing=q.hardwareRT=blocks;
+      both.draw(cam,640,360,false,q,false);
+      check(both.stats.entityHardwareRT && both.gpu.rayTracingReady(true)==prepared,
+            "Entity and block hardware acceleration conflict");
+    }
+    std::puts("PASS entity Ray Query with and without hardware block tracing");
+    return 0;
+  }
+  if (argc>3 && std::wstring_view(argv[3])==L"--cpu-render") {
+    opts.backend=dda::Backend::Cpu;
+    Projection cpu(opts);
+    Quality q;
+    q.background=Quality::Transparent;
+    cam.fitVisible(cpu.bounds,1.5,[&](const auto& view,int w,int h) {
+      auto frame=cpu.cfg;
+      q.apply(frame);
+      frame.width=w; frame.height=h;
+      const uint8_t* pixels=nullptr;
+      std::string error;
+      if (!cpu.drawFrame(frame,view,cpu.stats,error,&pixels)) renderFailure(error);
+      return pixels;
+    });
+    auto render=[&] {
+      auto p=cpu.draw(cam,480,320,false,q);
+      return std::vector<uint8_t>(p,p+480*320*4);
+    };
+    const auto first=render();
+    check(cpu.cpuThreads && !cpu.stats.vramUsedMB,"Expected CPU-only frame");
+    q.entities=false;
+    check(render()!=first,"Missing entity geometry");
+    q.entities=true;
+    q.signs=false;
+    check(render()!=first,"Missing sign geometry");
+    q.signs=true;
+    ExportProgress progress;
+    check(exportPng(cpu,cam,q,{481,321,1},L"cpu-export.png",progress),"CPU export");
+    check(first==render(),"CPU preview changed after export");
+    progress.cancel=true;
+    check(!exportPng(cpu,cam,q,{481,321,1},L"cpu-export.png",progress),"CPU cancellation");
+    std::puts("PASS CPU preview, details, export, restore and cancellation");
+    return 0;
+  }
   Projection scene(opts);
   cam = {};
   cam.fit(scene.bounds, 16.0/9);
   Quality quality;
   quality.adaptiveDdaBatch=quality.adaptivePathBatch=false; // fixed samples per draw for reference tests
-  check(quality.samples == 64 && !quality.animateFluids, "Unexpected viewer defaults");
+  check(quality.samples == 64, "Unexpected viewer defaults");
   if (argc > 3 && std::wstring_view(argv[3]) == L"--submissions") {
     using namespace tuff::vkc;
     auto frame = scene.cfg;
@@ -493,6 +1072,70 @@ int wmain(int argc, wchar_t** argv) try {
     check(image.begin(output, w, h) && image.writeBandRgba(pixels, h) && image.finish(), "Save PNG");
     return std::vector<uint8_t>(pixels, pixels + size_t(w)*h*4);
   };
+  if (argc>3 && (std::wstring_view(argv[3])==L"--stained-glass" ||
+                 std::wstring_view(argv[3])==L"--water-transmission")) {
+    using namespace tuff::vkc;
+    ModelBaker baker;
+    check(baker.init(opts.clientJarPath, {}), "Cannot open test assets");
+    for (auto color : {"white","orange","magenta","light_blue","yellow","lime","pink","gray",
+                       "light_gray","cyan","purple","blue","brown","green","red","black"}) {
+      const auto sid = baker.internBlockState(std::string(color)+"_stained_glass");
+      const auto& info = baker.blockInfoOf(sid);
+      check(info.meta == (packBlockMeta(RL_TranslucentCube,false,true,TM_None) | kBlockFlagStainedGlass)
+            && !info.bakedQuadCount, "Stained glass cube classification");
+    }
+    const auto pane = baker.internBlockState("yellow_stained_glass_pane",
+        {{"east","true"},{"west","true"},{"north","false"},{"south","false"},{"waterlogged","true"}});
+    for (auto sid : {pane, baker.internBlockState("glass"), baker.internBlockState("ice")})
+      check(!(baker.blockInfoOf(sid).meta & kBlockFlagStainedGlass), "Unrelated glass absorption");
+    checkMediumMasks();
+    // stained_box.nbt and water_box.nbt: a horizontal center ray travels 12 blocks.
+    cam.pose = {6.,6.,24.,-Camera::pi/2,0.f};
+    quality.background = Quality::Transparent;
+    quality.volumetricTranslucent = true;
+    auto transmitted = [&](float percent) {
+      quality.mediumTransmissionPercent = percent;
+      const auto* pixels = scene.draw(cam,129,129,false,quality,true);
+      check(scene.passCount==1, "Stale volume accumulation");
+      return 255-pixels[(64*129+64)*4+3];
+    };
+    const int clear = transmitted(100), normal = transmitted(98), opaque = transmitted(0);
+    std::printf("Through 12 blocks at 100/98/0 percent: %d %d %d / 255\n",clear,normal,opaque);
+    check(clear>0 && clear<255 && opaque==0 && std::abs(clear*std::pow(.98,12)-normal)<2.,
+          "Wrong medium attenuation");
+    if (std::wstring_view(argv[3])==L"--water-transmission") {
+      // A descending ray enters each covered cell at y=1, exactly on its upper face.
+      cam.pose = {6.5,10.5,6.5,0.f,-1.5698f};
+      const int inside = transmitted(100), down = transmitted(90);
+      std::printf("Descending through 10.5 blocks at 100/90 percent: %d %d / 255\n",inside,down);
+      check(inside>0 && std::abs(inside*std::pow(.90,10.5)-down)<2.,
+            "Covered water omitted when entering from above");
+    }
+    return 0;
+  }
+  if (argc>3 && std::wstring_view(argv[3])==L"--volumetric") {
+    check(!quality.volumetricTranslucent, "Volumetric absorption must be opt-in");
+    scene.fitVisible(cam,16./9,quality);
+    const auto surface = snapshot(L"surface.png",false);
+    quality.volumetricTranslucent = true;
+    const auto volume = snapshot(L"volume.png",true);
+    check(scene.passCount==1 && scene.cfg.volumetricTranslucent && volume!=surface,
+          "Expected new volume history and changed translucent pixels");
+    ExportProgress progress;
+    check(exportPng(scene,cam,quality,{1280,720,0,1},L"volume-export.png",progress), "Volume export");
+    auto frame = scene.cfg;
+    quality.rayTracing = true;
+    quality.apply(frame);
+    check(!frame.volumetricTranslucent, "DDA absorption leaked into path tracing");
+    quality.rayTracing = false;
+    quality.apply(frame);
+    check(frame.volumetricTranslucent, "DDA absorption lost on return");
+    quality.volumetricTranslucent = false;
+    check(snapshot(L"surface-restored.png",true)==surface && scene.passCount==1,
+          "Surface pixels not restored after volume toggle");
+    std::puts("PASS volume, accumulation reset, PT isolation and restoration");
+    return 0;
+  }
   if(argc>3 && std::wstring_view(argv[3])==L"--motion") {
     for(int frame=0;frame<80;++frame) {
       cam.turn(1.,0.);
@@ -916,21 +1559,9 @@ int wmain(int argc, wchar_t** argv) try {
     ExportProgress progress;
     check(exportPng(scene,cam,quality,{1280,720,0,1},L"entity-export.png",progress),"Export");
     check(snapshot(L"restored.png",false)==initial && stats.entityTriangles,"Export corrupted view");
-    if (scene.hasAnimation) {
-      quality = {};
-      quality.animateFluids = true;
-      for (int frame=0; frame<20; ++frame) {
-        quality.fluidLayers = scene.animationAt(frame);
-        quality.shadows = frame >= 10;
-        scene.draw(cam,1424,761,false,quality,true);
-        check(scene.passCount==1 && scene.cfg.ssaa==2, "Animation accumulated stale DDA history");
-      }
-      quality.animateFluids = false;
-      scene.draw(cam,1424,761,false,quality,false);
-      scene.draw(cam,1424,761,false,quality,true);
-      check(scene.stats.reusedEntities && scene.passCount==2,"Paused animation did not reuse entities");
-      std::puts("PASS animated 2x2, shadow toggle, pause and DDA refinement");
-    }
+    scene.draw(cam,1424,761,false,quality,false);
+    scene.draw(cam,1424,761,false,quality,true);
+    check(scene.stats.reusedEntities && scene.passCount==2,"Static frame did not reuse entities");
     std::puts("PASS resolution, shadows, camera, visibility, export, cache invalidation");
     return 0;
   }
@@ -947,22 +1578,12 @@ int wmain(int argc, wchar_t** argv) try {
               metrics.hasBudget,metrics.localUsage,metrics.localBudget,metrics.ram);
   std::printf("Entities %u, signs %u\n", scene.entityCount, scene.signCount);
   if (argc > 3 && std::wstring_view(argv[3]) == L"--fluid") {
-    check(scene.hasAnimation, "Missing animated fluid textures");
-    quality.animateFluids = true;
-    quality.samples = 1;
-    quality.fluidLayers = scene.animationAt(0);
-    auto first = snapshot(L"flow-start.png",false);
-    check(first == initial, "Unexpected first fluid frame");
-    quality.fluidLayers = scene.animationAt(13);
-    auto next = snapshot(L"flow-next.png",true);
-    check(scene.passCount == 1 && next != first, "Fluid animation frozen");
+    check(snapshot(L"flow-static.png",false)==initial, "Static fluid changed between draws");
     ExportProgress progress;
     check(exportPng(scene,cam,quality,{1280,720,0,1},L"flow-export.png",progress), "Fluid export");
-    quality.animateFluids = false;
-    check(snapshot(L"flow-paused.png",false)==next, "Paused frame changed");
-    quality.samples = 16;
+    check(snapshot(L"flow-restored.png",false)==initial, "Fluid changed after export");
     scene.draw(cam,1280,720,false,quality,true);
-    check(scene.passCount==2, "Paused fluids failed to refine");
+    check(scene.passCount==2, "Static fluids failed to refine");
     quality = {};
   } else if (argc > 3 && std::wstring_view(argv[3]) == L"--export") {
     ExportProgress progress;

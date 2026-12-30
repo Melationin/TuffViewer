@@ -822,7 +822,7 @@ uint16_t SchematicRegionData::getBlock(int32_t wx, int32_t wy, int32_t wz) const
 
 bool loadSchematicFile(const std::filesystem::path& path, ModelBaker& baker,
                        LoadedSchematic& outSchematic, std::string& error,
-                       SchematicProgressFn progress, const std::atomic<bool>* cancel) {
+                       SchematicProgressFn progress, const std::atomic<bool>* cancel, SourceObserver* observer) {
   auto t0 = std::chrono::steady_clock::now();
   outSchematic = {};
 
@@ -847,6 +847,7 @@ bool loadSchematicFile(const std::filesystem::path& path, ModelBaker& baker,
   std::vector<uint8_t> raw(static_cast<size_t>(sz));
   ifs.seekg(0);
   ifs.read(reinterpret_cast<char*>(raw.data()), sz);
+  if (observer && ifs) observer->consume(raw.data(),raw.size());
 
   try {
     std::vector<uint8_t> nbtBytes;

@@ -17,6 +17,8 @@ constexpr uint32_t kMaxQuadsPerDraw = 65536u;
 constexpr uint32_t kOpaqueDistanceBins = 4;
 constexpr uint32_t kBlockFlagSmartLeaf = (1u << 21u);
 constexpr uint32_t kBlockFlagWaterlogged = (1u << 22u);
+constexpr uint32_t kBlockFlagStainedGlass = (1u << 23u);
+constexpr uint32_t kBlockFlagAxisModel = (1u << 24u);
 constexpr uint32_t kNearTranslucentScratchFaces = 65536u;
 constexpr uint32_t kNearCustomTranslucentScratch = 32768u;
 constexpr uint32_t kMeshletMaxFaces = 32u;
@@ -86,7 +88,8 @@ struct alignas(16) BlockRenderInfo {
   uint32_t faceTex[3]; // [0]=(+X | (-X<<16)), [1]=(+Y | (-Y<<16)), [2]=(+Z | (-Z<<16))
   // bits 0..3: renderLayer, bit 4: occludes, bit 5: cullSameType,
   // bits 6..8: tintMode (0=none,1=grass,2=foliage,3=water,4=grassTop+overlay,5=fixedTint),
-  // bits 9..20: overlayTexLayer (12b), bit 21: smartLeaf, bit 22: waterlogged
+  // bits 9..20: overlayTexLayer (12b), bit 21: smartLeaf, bit 22: waterlogged, bit 23: stained glass cube,
+  // bit 24: all model faces are axis-aligned
   uint32_t meta;
   uint32_t bakedQuadOffset;
   uint32_t bakedQuadCount;
@@ -146,10 +149,11 @@ struct alignas(16) BakedQuadGpu {
   // bits 0..2: cullFace (0..5, 7=none); bits 3..5: shadeDir (0..5, 6=noShade->1.0);
   // bits 6..7: renderPass (0=CustomOpaque, 1=CustomCutout, 2=CustomTranslucent);
   // bits 8..10: tintMode (0=none,1=grass,2=foliage,3=water,5=fixedTint);
-  // bit 11: useAo; bits 16..31: fixedTintRGB565
+  // bit 11: useAo; bits 12..13: constant coordinate of an axis plane; bits 16..31: fixedTintRGB565
   uint32_t meta;
-  uint32_t pad0;
-  uint32_t pad1;
+  // First quad: model AABB. Quads 1..6 may store signed-axis face masks.
+  uint32_t boundsMin;
+  uint32_t boundsMax;
 };
 static_assert(sizeof(BakedQuadGpu) == 96, "BakedQuadGpu must be 96 bytes");
 static_assert(offsetof(BakedQuadGpu, pos) == 0);

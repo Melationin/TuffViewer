@@ -1,4 +1,7 @@
 #version 460
+#ifdef DISPLAY_QUERY
+#extension GL_EXT_ray_query : require
+#endif
 #ifdef DDA_ENTITIES
 #extension GL_EXT_samplerless_texture_functions : require
 #endif
@@ -10,6 +13,8 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const bool sceneHasFluids = true;
+layout(constant_id = 1) const bool skipEmpty = false;
+layout(constant_id = 2) const bool sceneHasAxisModels = true;
 #ifdef DDA_PROFILE
 #include "dda_profile.glsl"
 #else
@@ -38,10 +43,10 @@ struct BakedQuadGpu {
     uint texLayer;
     // bits 0..2: cullFace (0..5, 7=none); bits 3..5: shadeDir (0..5, 6=noShade);
     // bits 6..7: renderPass (0=Opaque, 1=Cutout, 2=Translucent);
-    // bits 8..10: tintMode; bit 11: useAo; bits 16..31: fixedTintRGB565
+    // bits 8..10: tintMode; bit 11: useAo; bits 12..13: plane axis; bits 16..31: fixedTintRGB565
     uint meta;
-    uint pad0;
-    uint pad1;
+    uint boundsMin;
+    uint boundsMax;
 };
 
 layout(std140, set = 0, binding = 0) uniform FrameUniforms {
@@ -91,7 +96,13 @@ layout(std430, set = 0, binding = 9) buffer OutPixelBuf {
     uint outRgba[];
 };
 
+// Shared with the path tracer. Only allocate/write a full guide when
+// raster geometry is present. Reverse Z uses zero for the sky.
+layout(std430, set = 0, binding = 10) writeonly buffer Depth { vec4 outDepthTrans[]; };
+float guideDepth = 0.;
 float uncovered = 0.0;
+float displayStart, displayLimit;
+vec4 displayForeground;
 #ifdef DDA_ENTITIES
 layout(set = 0, binding = 20) uniform texture2DMS entityColors;
 layout(set = 0, binding = 21) uniform texture2DMS entityDepths;
@@ -166,11 +177,10 @@ int getSectionEntry(ivec3 sec) {
     return sectionGrid[idx];
 }
 
-uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
+uint decodeVoxel(uvec2 packing, ivec3 lpos) {
     uint vIdx = uint(lpos.x) + uint(lpos.z) * 16u + uint(lpos.y) * 256u;
-    uvec4 meta = brickMeta[brickIdx];
-    uint base = meta.z;
-    uint packInfo = meta.w;
+    uint base = packing.x;
+    uint packInfo = packing.y;
     uint bpeLog2 = packInfo & 7u;
     // All index widths divide 32. Raw 16-bit states have zero palette words.
     uint bit = vIdx << bpeLog2;
@@ -183,12 +193,13 @@ uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
 
 
 
+uint getBrickVoxel(uint brickIdx, ivec3 lpos) {
+    return decodeVoxel(brickMeta[brickIdx].zw, lpos);
+}
+
 bool subBrickOccupied(uvec2 mask, ivec3 sub) {
     uint bit = uint(sub.x) + uint(sub.z) * 4u + uint(sub.y) * 16u;
-    if (bit < 32u) {
-        return ((mask.x >> bit) & 1u) != 0u;
-    }
-    return ((mask.y >> (bit - 32u)) & 1u) != 0u;
+    return (((bit < 32u ? mask.x : mask.y) >> (bit & 31u)) & 1u) != 0u;
 }
 
 uint sampleWorldVoxelState(ivec3 gv) {
@@ -229,6 +240,8 @@ vec2 computeFaceUv(uint dir, vec3 pLocal) {
     if (dir == 4u) return vec2(pLocal.x,       1.0 - pLocal.y);
     return vec2(1.0 - pLocal.x, 1.0 - pLocal.y);
 }
+
+#include "display.glsl"
 
 vec4 samplePlaneTexGrad(uint texLayer, vec2 uv, vec3 N, vec3 U, vec3 V, float tHit,
                         vec3 rd, vec3 rdDx, vec3 rdDy, vec2 uvScale) {
@@ -325,6 +338,16 @@ struct TransState {
     vec3 medRgb;
     float medSigma;
 };
+
+// Flush the portion preceding a water/glass voxel before that voxel
+// contributes to the ray. Never blend a layer twice across intervals.
+void displaysBefore(vec3 ro, vec3 rd, float t, inout TransState ts) {
+    if (!sceneHasDisplays || ubo.camSec.w==0 || t<=displayStart) return;
+    vec4 layers=displayLayers(ro,rd,displayStart,t);
+    ts.accum+=ts.remain*layers.rgb;
+    ts.remain*=1.-layers.a;
+    displayStart=t;
+}
 
 void resetTransMedia(inout TransState ts) {
     ts.prevSid = 0u;
@@ -431,6 +454,8 @@ bool testCrossPlant(vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint state
     return found;
 }
 
+float mediumAbsorption() { return uintBitsToFloat(ubo.maxMeshletsPerBin.z); }
+
 #include "fluid.glsl"
 
 bool testSimpleVoxel(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint stateId,
@@ -501,7 +526,9 @@ bool testSimpleVoxel(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 g
             ts.remain *= (1.0 - aSurf);
         }
         ts.medRgb = rgb * lm;
-        ts.medSigma = clamp(a * 0.38, 0.08, 0.45);
+        // kBlockFlagStainedGlass: the surface texture and interior density are independent.
+        ts.medSigma = (meta & (1u << 23u)) != 0u ? mediumAbsorption()
+                                                 : clamp(a * 0.38, 0.08, 0.45);
         return integrateMediumStep(max(tEnd - tHit, 0.0), exactVox, hDir, stateId, layer, ts, outHit);
     }
 
@@ -570,6 +597,50 @@ bool testSimpleVoxel(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 g
     return true;
 }
 
+// Each signed normal owns a bitset of faces. Select the three opposing
+// sides once per model, retaining the original draw order for equal depths.
+uint axisFacingWord(uint base, vec3 rd) {
+    uint x = rd.x < 0. ? bakedQuads[base].boundsMin : bakedQuads[base].boundsMax;
+    uint y = rd.y < 0. ? bakedQuads[base+1u].boundsMin : bakedQuads[base+1u].boundsMax;
+    uint z = rd.z < 0. ? bakedQuads[base+2u].boundsMin : bakedQuads[base+2u].boundsMax;
+    return x | y | z;
+}
+
+// One box per model. Do not clip to the voxel interval: resource packs can
+// extend beyond a voxel. Keep the original face test as the final authority.
+bool intersectsModel(uint offset, vec3 roL, vec3 rd, vec3 invRd) {
+    uint loBits = bakedQuads[offset].boundsMin;
+    uint hiBits = bakedQuads[offset].boundsMax;
+    if ((loBits | hiBits) == 0u) return true;
+    uvec3 shifts = uvec3(0, 10, 20);
+    vec3 lo = vec3((uvec3(loBits) >> shifts) & 1023u) / 128.0 - 4.0;
+    vec3 hi = vec3((uvec3(hiBits) >> shifts) & 1023u) / 128.0 - 4.0;
+    // Cover the face tolerance and floating-point cancellation at long range.
+    vec3 margin = (hi - lo) * 0.0001 + 0.0001 + abs(roL) * 0.000002;
+    lo -= margin;
+    hi += margin;
+    // The DDA clamps tiny directions. Use the actual ray for those slabs.
+    if (any(lessThan(abs(rd), vec3(1e-7)))) {
+        bvec3 parallel = equal(rd, vec3(0.0));
+        if (any(mix(bvec3(false), lessThan(roL, lo), parallel)) ||
+            any(mix(bvec3(false), greaterThan(roL, hi), parallel))) return false;
+        invRd = 1.0 / mix(rd, vec3(1.0), parallel);
+        lo = mix(lo, vec3(-1e30), parallel);
+        hi = mix(hi, vec3(1e30), parallel);
+    }
+    vec3 a = (lo - roL) * invRd;
+    vec3 b = (hi - roL) * invRd;
+    vec3 nearT = min(a, b), farT = max(a, b);
+    return max(0.0, max(nearT.x, max(nearT.y, nearT.z))) <= min(farT.x, min(farT.y, farT.z));
+}
+
+// Cyclic projection preserves the winding of the two in-plane coordinates.
+// The edges can be rotated within the plane; they need not follow the UV axes.
+vec2 planeUV(vec3 v, uint axis) {
+    return axis == 0u ? v.yz : (axis == 1u ? v.zx : v.xy);
+}
+float det2(vec2 a, vec2 b) { return a.x*b.y - a.y*b.x; }
+
 bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, uint stateId,
                   float tVox, uint entryDir, float tEnd, bool volumetricTrans,
                   inout TransState ts, inout HitInfo outHit) {
@@ -580,12 +651,19 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         return false;
     }
 
+    if (sceneHasDisplays && layer!=1u && layer!=3u)
+        displaysBefore(ro,rd,tVox,ts);
     uint quadCount = blocks[stateId].bakedQuadCount;
     if (quadCount > 0u || layer == 4u) {
         COUNT(models);
         uint quadOffset = blocks[stateId].bakedQuadOffset;
         bool cullSame = ((meta >> 5u) & 1u) != 0u;
         vec3 roL = ro - vec3(gv);
+        if (quadCount != 0u && !intersectsModel(quadOffset, roL, rd, invRd)) {
+            // Waterlogged blocks can contain fluid outside their solid model.
+            if (!sceneHasFluids || (blocks[stateId].fluidData & 0xf000u) == 0u) return false;
+            quadCount = 0u;
+        }
         float bestT = rayLimit;
         bool gotHit = false;
         bool bestIsTrans = false;
@@ -593,10 +671,61 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
         candHit.hit = false;
 
         BEGIN_TIME(quadTicks);
-        for (uint qi = 0u; qi < quadCount; ++qi) {
+        bool axisModel = sceneHasAxisModels && (meta & (1u << 24)) != 0u;
+        bool useMask = axisModel && quadCount >= 4u && quadCount <= 64u;
+        uvec2 remaining = uvec2(0u);
+        if (useMask) {
+            remaining.x = axisFacingWord(quadOffset+1u, rd);
+            if (quadCount > 32u) remaining.y = axisFacingWord(quadOffset+4u, rd);
+        }
+        for (uint index = 0u; index < quadCount; ++index) {
+            uint qi = index;
+            if (useMask) {
+                // Ascending indices preserve tie breaking for coplanar faces.
+                if ((remaining.x | remaining.y) == 0u) break;
+                bool high = remaining.x == 0u;
+                uint word = high ? remaining.y : remaining.x;
+                qi = uint(findLSB(word)) + (high ? 32u : 0u);
+                if (high) remaining.y &= remaining.y - 1u;
+                else remaining.x &= remaining.x - 1u;
+            }
             COUNT(quads);
             BakedQuadGpu q = bakedQuads[quadOffset + qi];
             uint qMeta = q.meta;
+            vec3 p0 = vec3(q.pos[0],  q.pos[1],  q.pos[2]);
+            vec3 p1 = vec3(q.pos[3],  q.pos[4],  q.pos[5]);
+            vec3 p3 = vec3(q.pos[9],  q.pos[10], q.pos[11]);
+            vec3 e1 = p1 - p0;
+            vec3 e2 = p3 - p0;
+            // Axis models carry a signed area on just the plane axis.
+            // The two dot products reduce to the scalar plane equation,
+            // with the same area-scaled grazing threshold as tilted faces.
+            vec3 nRaw = axisModel ? vec3(q.pos[6], q.pos[7], q.pos[8]) : cross(e1, e2);
+            float n2 = dot(nRaw, nRaw);
+            if (n2 < 1e-10) continue;
+            float denom = dot(rd, nRaw);
+            if (denom >= -1e-7) continue;
+            float tHit = dot(p0 - roL, nRaw) / denom;
+            if (tHit < 0.0 || tHit >= bestT) continue;
+            vec3 pHit = roL + rd * tHit;
+            vec3 h = pHit - p0;
+            float invN2 = 1.0 / n2;
+            float a, b;
+            if (axisModel) {
+                uint axis = (qMeta >> 12u) & 3u;
+                float area = nRaw.x + nRaw.y + nRaw.z;
+                vec2 delta = planeUV(h, axis);
+                a = det2(delta, planeUV(e2, axis)) * area * invN2;
+                b = det2(planeUV(e1, axis), delta) * area * invN2;
+            } else {
+                a = dot(cross(h, e2), nRaw) * invN2;
+                b = dot(cross(e1, h), nRaw) * invN2;
+            }
+            if (a < -1e-4 || a > 1.0001 || b < -1e-4 || b > 1.0001) continue;
+            a = clamp(a, 0.0, 1.0);
+            b = clamp(b, 0.0, 1.0);
+
+            // Delay the neighbour fetch until the ray is inside the face.
             uint cullFace = qMeta & 7u;
             if (cullFace < 6u) {
                 uint nbSid = sampleWorldVoxelState(gv + kNormals[cullFace]);
@@ -604,35 +733,6 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
                     continue;
                 }
             }
-
-            vec3 p0 = vec3(q.pos[0],  q.pos[1],  q.pos[2]);
-            vec3 p1 = vec3(q.pos[3],  q.pos[4],  q.pos[5]);
-            vec3 p3 = vec3(q.pos[9],  q.pos[10], q.pos[11]);
-            vec3 e1 = p1 - p0;
-            vec3 e2 = p3 - p0;
-            vec3 nRaw = cross(e1, e2);
-            float n2 = dot(nRaw, nRaw);
-            if (n2 < 1e-10) {
-                continue;
-            }
-            float denom = dot(rd, nRaw);
-            if (denom >= -1e-7) {
-                continue; // back-face or parallel (matches VK_CULL_MODE_BACK_BIT)
-            }
-            float tHit = dot(p0 - roL, nRaw) / denom;
-            if (tHit < 0.0 || tHit >= bestT) {
-                continue;
-            }
-            vec3 pHit = roL + rd * tHit;
-            vec3 h = pHit - p0;
-            float invN2 = 1.0 / n2;
-            float a = dot(cross(h, e2), nRaw) * invN2;
-            float b = dot(cross(e1, h), nRaw) * invN2;
-            if (a < -1e-4 || a > 1.0001 || b < -1e-4 || b > 1.0001) {
-                continue;
-            }
-            a = clamp(a, 0.0, 1.0);
-            b = clamp(b, 0.0, 1.0);
 
             vec2 uv0 = vec2(q.uv[0], q.uv[1]);
             vec2 uv1 = vec2(q.uv[2], q.uv[3]);
@@ -739,9 +839,22 @@ bool testVoxelHit(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy, ivec3 gv, 
     return testSimpleVoxel(ro, rd, invRd, rdDx, rdDy, gv, stateId, tVox, entryDir, tEnd, volumetricTrans, ts, outHit);
 }
 
+// Select just one axis, preserving the original X, Y, Z priority on ties.
+// Adjacent samples can step on different axes without separate control flow.
+void stepDda(inout ivec3 cell, inout vec3 tMax, vec3 delta, ivec3 stepSign,
+             ivec3 posStep, out float tCur, out uint dir) {
+    bool xFirst = tMax.x <= tMax.y && tMax.x <= tMax.z;
+    bool yFirst = tMax.y <= tMax.z;
+    bvec3 inc = bvec3(xFirst, !xFirst && yFirst, !xFirst && !yFirst);
+    tCur = min(tMax.x, min(tMax.y, tMax.z));
+    tMax = mix(tMax, tMax + delta, inc);
+    cell = mix(cell, cell + stepSign, inc);
+    dir = xFirst ? uint(posStep.x) : (yFirst ? 2u + uint(posStep.y) : 4u + uint(posStep.z));
+}
+
 bool marchBrickSub(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
                    ivec3 stepSign, ivec3 posStep, vec3 tDeltaVox,
-                   ivec3 sec, ivec3 sub, bool isUniformCustom, uint uniformSid, uint brickIdx,
+                   ivec3 sec, ivec3 sub, bool isUniformCustom, uint uniformSid, uvec2 packing,
                    float tSubStart, float tSubEnd, uint subEntryDir, bool volumetricTrans,
                    inout TransState ts, inout HitInfo outHit) {
     ivec3 minV = sub * 4;
@@ -754,7 +867,7 @@ bool marchBrickSub(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
 
     for (int i = 0; i < 12; ++i) {
         float tNext = min(min(tMaxVox.x, min(tMaxVox.y, tMaxVox.z)), tSubEnd);
-        uint sid = isUniformCustom ? uniformSid : getBrickVoxel(brickIdx, vox);
+        uint sid = isUniformCustom ? uniformSid : decodeVoxel(packing, vox);
         COUNT(voxels);
         if (sid != 0u) {
             if (TIMED_TEST(hitTicks, testVoxelHit(ro, rd, invRd, rdDx, rdDy, sec * 16 + vox, sid, tCur, dir, tNext,
@@ -765,22 +878,7 @@ bool marchBrickSub(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
             COUNT(air);
             resetTransMedia(ts);
         }
-        if (tMaxVox.x <= tMaxVox.y && tMaxVox.x <= tMaxVox.z) {
-            tCur = tMaxVox.x;
-            tMaxVox.x += tDeltaVox.x;
-            vox.x += stepSign.x;
-            dir = (stepSign.x > 0) ? 1u : 0u;
-        } else if (tMaxVox.y <= tMaxVox.z) {
-            tCur = tMaxVox.y;
-            tMaxVox.y += tDeltaVox.y;
-            vox.y += stepSign.y;
-            dir = (stepSign.y > 0) ? 3u : 2u;
-        } else {
-            tCur = tMaxVox.z;
-            tMaxVox.z += tDeltaVox.z;
-            vox.z += stepSign.z;
-            dir = (stepSign.z > 0) ? 5u : 4u;
-        }
+        stepDda(vox, tMaxVox, tDeltaVox, stepSign, posStep, tCur, dir);
         if (tCur >= rayLimit || any(lessThan(vox, minV)) || any(greaterThanEqual(vox, maxV))) {
             break;
         }
@@ -795,7 +893,14 @@ bool marchBrick(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
     bool isUniformCustom = (entry < 0);
     uint uniformSid = isUniformCustom ? uint(-(entry + 1)) : 0u;
     uint brickIdx = isUniformCustom ? 0u : uint(entry - 1);
-    uvec2 mask = isUniformCustom ? uvec2(0xFFFFFFFFu) : brickMeta[brickIdx].xy;
+    uvec4 info = isUniformCustom ? uvec4(0xFFFFFFFFu) : brickMeta[brickIdx];
+    uvec2 mask = info.xy;
+    uvec4 media = uvec4(0u);
+    uint base = ubo.maxMeshletsPerBin.w;
+    if (base != 0u) {
+        uint index = uint(sec.x) + pc.dimSecX * (uint(sec.z) + pc.dimSecZ * uint(sec.y));
+        media = brickMeta[base - 1u + index];
+    }
     if (mask.x == 0u && mask.y == 0u) {
         resetTransMedia(ts);
         return false;
@@ -810,32 +915,24 @@ bool marchBrick(vec3 ro, vec3 rd, vec3 invRd, vec3 rdDx, vec3 rdDy,
     for (int i = 0; i < 12; ++i) {
         float tNext = min(min(tMaxSub.x, min(tMaxSub.y, tMaxSub.z)), tSecEnd);
         COUNT(subs);
-        if (isUniformCustom || subBrickOccupied(mask, sub)) {
-            if (TIMED_TEST(subTicks, marchBrickSub(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaVox,
-                              sec, sub, isUniformCustom, uniformSid, brickIdx,
+        if (!isUniformCustom && !subBrickOccupied(mask, sub)) {
+            COUNT(emptySubs);
+            resetTransMedia(ts);
+        } else if (tNext > tCur && subBrickOccupied(media.zw, sub) &&
+            (!volumetricTrans || (pc.flags & 2u) == 0u || mediumAbsorption() == 0.0)) {
+            resetTransMedia(ts);
+            if (volumetricTrans) absorbWater(sec*16 + sub*4, tCur, tNext-tCur, ts);
+        } else {
+            bool glass = tNext > tCur && subBrickOccupied(media.xy, sub) && ts.prevSid != 0u &&
+                         decodeVoxel(info.zw, sub*4) == ts.prevSid;
+            if ((!glass || !skipGlassSpan(tNext-tCur, volumetricTrans, ts)) &&
+                TIMED_TEST(subTicks, marchBrickSub(ro, rd, invRd, rdDx, rdDy, stepSign, posStep, tDeltaVox,
+                              sec, sub, isUniformCustom, uniformSid, info.zw,
                               tCur, tNext, dir, volumetricTrans, ts, outHit))) {
                 return true;
             }
-        } else {
-            COUNT(emptySubs);
-            resetTransMedia(ts);
         }
-        if (tMaxSub.x <= tMaxSub.y && tMaxSub.x <= tMaxSub.z) {
-            tCur = tMaxSub.x;
-            tMaxSub.x += tDeltaSub.x;
-            sub.x += stepSign.x;
-            dir = (stepSign.x > 0) ? 1u : 0u;
-        } else if (tMaxSub.y <= tMaxSub.z) {
-            tCur = tMaxSub.y;
-            tMaxSub.y += tDeltaSub.y;
-            sub.y += stepSign.y;
-            dir = (stepSign.y > 0) ? 3u : 2u;
-        } else {
-            tCur = tMaxSub.z;
-            tMaxSub.z += tDeltaSub.z;
-            sub.z += stepSign.z;
-            dir = (stepSign.z > 0) ? 5u : 4u;
-        }
+        stepDda(sub, tMaxSub, tDeltaSub, stepSign, posStep, tCur, dir);
         if (tCur >= rayLimit || any(lessThan(sub, ivec3(0))) || any(greaterThanEqual(sub, ivec3(4)))) {
             break;
         }
@@ -1141,6 +1238,7 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
                         break;
                     }
                 } else if (boxCount == 0u && uLayer == 5u) {
+                    if (sceneHasDisplays) displaysBefore(ro,rd,tCur,ts);
                     bool skipUniformTrans = uniformSid == ts.prevSid && (blocks[uniformSid].meta & 32u) != 0u;
                     if (skipUniformTrans) {
                         if (volumetricTrans) {
@@ -1173,24 +1271,34 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
         } else {
             COUNT(emptySections);
             resetTransMedia(ts);
+            if (skipEmpty) {
+                uint base = pc.dimSecX * pc.dimSecY * pc.dimSecZ;
+                uvec3 size = (uvec3(pc.dimSecX,pc.dimSecY,pc.dimSecZ)+3u)>>2;
+                uvec3 cell = uvec3(sec)>>2;
+                int mask = sectionGrid[base + cell.x + size.x*(cell.z+size.z*cell.y)];
+                if (mask != 0) {
+                    // Last section inside this empty cell on each ray axis.
+                    ivec3 left = (sec ^ -posStep) & ivec3(mask);
+                    vec3 end = tMaxSec + vec3(left)*tDeltaSec;
+                    float leave = min(end.x,min(end.y,end.z));
+                    // 15 additions and a multiply-add can round differently.
+                    // Stop short of the first possible exit, then use the
+                    // original X/Y/Z tie breaking for the boundary step.
+                    float before = leave - (abs(leave)*2e-6 + 1e-5);
+                    if (before >= tExit) break;
+                    // Preserve each axis's addition order exactly. Independent
+                    // internal crossings can advance in parallel without reads.
+                    for (int i=0; i<15; ++i) {
+                        bvec3 advance = lessThan(tMaxSec,vec3(before));
+                        if (!any(advance)) break;
+                        sec = mix(sec,sec+stepSign,advance);
+                        tMaxSec = mix(tMaxSec,tMaxSec+tDeltaSec,advance);
+                    }
+                }
+            }
         }
 
-        if (tMaxSec.x <= tMaxSec.y && tMaxSec.x <= tMaxSec.z) {
-            tCur = tMaxSec.x;
-            tMaxSec.x += tDeltaSec.x;
-            sec.x += stepSign.x;
-            dir = (stepSign.x > 0) ? 1u : 0u;
-        } else if (tMaxSec.y <= tMaxSec.z) {
-            tCur = tMaxSec.y;
-            tMaxSec.y += tDeltaSec.y;
-            sec.y += stepSign.y;
-            dir = (stepSign.y > 0) ? 3u : 2u;
-        } else {
-            tCur = tMaxSec.z;
-            tMaxSec.z += tDeltaSec.z;
-            sec.z += stepSign.z;
-            dir = (stepSign.z > 0) ? 5u : 4u;
-        }
+        stepDda(sec, tMaxSec, tDeltaSec, stepSign, posStep, tCur, dir);
         if (tCur >= tExit || any(lessThan(sec, ivec3(0))) ||
             sec.x >= int(pc.dimSecX) || sec.y >= int(pc.dimSecY) || sec.z >= int(pc.dimSecZ)) {
             break;
@@ -1198,6 +1306,10 @@ vec3 traceRay(vec3 ro, vec3 baseRo, vec3 rd, vec3 rdDx, vec3 rdDy) {
     }
 
     END_TIME(traversalTicks);
+    if (sceneHasDisplays || (pc.flags & 65536u)!=0u) {
+        if (hit.hit) displayLimit=min(displayLimit,hit.t);
+        displayForeground=vec4(ts.accum,ts.remain);
+    }
 #ifdef DDA_ENTITIES
     if (hit.hit) entityColor.a = 0.;
 #endif
@@ -1290,7 +1402,20 @@ vec3 traceSample(vec2 uv, float diffScale, float depth) {
         rayLimit = max(0., (origin.z - depth*origin.w)/(depth*slope.w - slope.z));
     }
 #endif
-    return traceRay(ro, baseRo, rd, rdDx, rdDy);
+    displayStart=0.;
+    displayLimit=rayLimit;
+    displayForeground=vec4(0,0,0,1);
+    float before=uncovered;
+    vec3 under=traceRay(ro, baseRo, rd, rdDx, rdDy);
+    if ((pc.flags & 65536u)!=0u && displayLimit<1e29) {
+        vec4 clip=ubo.viewProj*vec4((ro-baseRo)+rd*displayLimit,1.);
+        guideDepth=max(guideDepth,clip.w>0. ? clamp(clip.z/clip.w,0.,1.) : 1.);
+    }
+    if (!sceneHasDisplays || ubo.camSec.w==0) return under;
+    if (displayStart>=displayLimit) return under;
+    vec4 layers=displayLayers(ro,rd,displayStart,displayLimit);
+    uncovered=before+(uncovered-before)*(1.-layers.a);
+    return displayForeground.a*layers.rgb + layers.a*displayForeground.rgb + (1.-layers.a)*under;
 }
 
 #if !defined(DDA_PROFILE) && !defined(DDA_SINGLE)
@@ -1386,6 +1511,9 @@ void main() {
 #else
         rgbSum=traceSample((pixel+offset)*invRes,scale,0.);
 #endif
+        // Seed the transparent postpass with the first subpixel's depth.
+        if ((pc.flags & 65536u)!=0u && lane==0u)
+            outDepthTrans[lid.y*pc.width+lid.x]=vec4(guideDepth,0,0,0);
     }
 #ifdef DDA_MULTISAMPLE
     if (count>1u) {

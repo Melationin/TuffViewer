@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#include "dda_renderer/api.hpp"
+#include "tuff_render/api.hpp"
 
 namespace {
 
@@ -31,15 +31,21 @@ std::string utf8FromWide(const std::wstring& w) {
 }
 
 void printUsage() {
-  std::cout << "tuff_dda_render - Standalone Schematic DDA Renderer (GPU Vulkan Compute + Pure CPU)\n\n"
+  std::cout << "tuff_dda_render - Tuff Render (GPU DDA / path tracing + CPU DDA)\n\n"
             << "Usage:\n"
             << "  tuff_dda_render <file.litematic|.schem|.nbt> -o <out.png> [options]\n"
             << "  tuff_dda_render <file.litematic|.schem|.nbt> --4corners <prefix> [options]\n\n"
             << "Options:\n"
             << "  -o, --out <out.png>           Single PNG output path\n"
             << "  --4corners <prefix>           Render 4 bird's-eye corners (_NE/_NW/_SW/_SE.png)\n"
-            << "  --jar <client.jar>            Minecraft client JAR (textures & models; auto-detected if omitted)\n"
+            << "  --jar <client.jar>            Override Viewer material selection with a client JAR\n"
             << "  --backend <gpu|cpu>           Render engine: gpu (default, Vulkan Compute) or cpu (0 MB VRAM)\n"
+            << "  --path-samples <1..4096>      GPU path tracing instead of DDA\n"
+            << "  --no-denoise                  Disable path tracing denoising\n"
+            << "  --no-entities | --no-signs    Hide entities or signs and their text\n"
+            << "  --raster-entities             Rasterize GPU entities instead of using BVH\n"
+            << "  --transparent                 Transparent PNG background\n"
+            << "  --timings                     Print wall stages and nested GPU timestamps (ms)\n"
             << "  --size <WxH>                  Output resolution (e.g. 3840x2160, 15360x8640; default: 3840x2160)\n"
             << "  --ssaa <1|2|4>                Super-sampling per axis (default: 2 = 2x2 RGSS)\n"
             << "  --fov <deg>                   Vertical FOV in degrees 1..140 (default: 28.0)\n"
@@ -89,7 +95,7 @@ bool parseSlice(const std::string& s, int32_t& outMin, int32_t& outMax) {
   }
 }
 
-bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
+bool parseArgs(tuff::render::RenderOptions& opts, bool& showHelp, std::string& err) {
   int wargc = 0;
   LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
   if (!wargv) {
@@ -131,11 +137,31 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
       if (!nextWide(v)) { freeArgs(); return false; }
       std::string s = utf8FromWide(v);
       for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      if (s == "gpu" || s == "vulkan") opts.backend = dda::Backend::Gpu;
-      else if (s == "cpu") opts.backend = dda::Backend::Cpu;
+      if (s == "gpu" || s == "vulkan") opts.backend = tuff::render::Backend::Gpu;
+      else if (s == "cpu") opts.backend = tuff::render::Backend::Cpu;
       else { err = "Invalid --backend (expected gpu|cpu): " + s; freeArgs(); return false; }
     } else if (arg == "--cpu") {
-      opts.backend = dda::Backend::Cpu;
+      opts.backend = tuff::render::Backend::Cpu;
+    } else if (arg == "--path-samples") {
+      std::wstring v;
+      if (!nextWide(v)) { freeArgs(); return false; }
+      if (v.empty() || v.size()>4 || v.find_first_not_of(L"0123456789")!=v.npos ||
+          std::stoi(v)<1 || std::stoi(v)>4096) {
+        err = "Expected --path-samples 1..4096"; freeArgs(); return false;
+      }
+      opts.pathSamples = std::stoi(v);
+    } else if (arg == "--no-entities") {
+      opts.showEntities = false;
+    } else if (arg == "--no-signs") {
+      opts.showSigns = false;
+    } else if (arg == "--transparent") {
+      opts.transparent = true;
+    } else if (arg == "--raster-entities") {
+      opts.rasterDisplays = true;
+    } else if (arg == "--no-denoise") {
+      opts.denoise = false;
+    } else if (arg == "--timings") {
+      opts.timings = true;
     } else if (arg == "--size") {
       std::wstring v;
       if (!nextWide(v)) { freeArgs(); return false; }
@@ -239,7 +265,7 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
         freeArgs();
         return false;
       }
-      opts.cameraOverride = dda::CameraOverride{
+      opts.cameraOverride = tuff::render::CameraOverride{
           nums[0], nums[1], nums[2], static_cast<float>(nums[3]), static_cast<float>(nums[4])};
     } else if (!arg.empty() && arg[0] != '-' && opts.schematicPath.empty()) {
       opts.schematicPath = std::filesystem::path(warg);
@@ -266,7 +292,8 @@ bool parseArgs(dda::RenderOptions& opts, bool& showHelp, std::string& err) {
 
 int main() {
   SetConsoleOutputCP(CP_UTF8);
-  dda::RenderOptions opts{};
+  tuff::render::RenderOptions opts{};
+  opts.rasterDisplays = false;
   bool showHelp = false;
   std::string err;
   if (!parseArgs(opts, showHelp, err)) {
@@ -279,27 +306,28 @@ int main() {
     return 0;
   }
 
-  dda::RenderResult res{};
-  if (!dda::renderSchematic(opts, res, err)) {
+  tuff::render::RenderResult res{};
+  if (!tuff::render::renderSchematic(opts, res, err)) {
     std::cerr << "[dda_render] Failed: " << err << "\n";
     return 1;
   }
 
-  std::cout << "\n=== TuffMC Standalone DDA Render Report ===\n"
+  std::cout << "\n=== Tuff Render Report ===\n"
             << std::fixed << std::setprecision(2)
             << "Schematic   : " << res.schematicName << " (" << res.sizeX << "x" << res.sizeY << "x" << res.sizeZ
             << ", " << res.regionCount << " regions, " << res.nonAirBlocks << " non-air blocks)\n"
             << "Backend     : " << res.deviceName << "\n"
-            << "Output      : " << res.width << "x" << res.height << " (" << opts.ssaa << "x" << opts.ssaa
-            << " SSAA, " << res.viewCount << " views)\n"
+            << "Output      : " << res.width << "x" << res.height << " ("
+            << (opts.pathSamples ? std::to_string(opts.pathSamples) + " spp PT" :
+                std::to_string(opts.ssaa) + "x" + std::to_string(opts.ssaa) + " SSAA") << ", " << res.viewCount << " views)\n"
             << "Projection  : "
             << (opts.orthographic ? "Orthographic" : "Perspective")
             << " (FOV=" << std::setprecision(1) << opts.fovDeg << " deg, Pitch=" << opts.pitchDeg << " deg)\n"
             << std::setprecision(2)
             << "Load / Pack : " << res.loadMs << " ms load, " << res.packMs << " ms pack ("
             << res.gridMB << " MB, " << res.brickCount << " bricks)\n";
-  if (opts.backend == dda::Backend::Gpu) {
-    std::cout << "GPU Upload  : " << res.uploadMs << " ms\n"
+  if (opts.backend == tuff::render::Backend::Gpu) {
+    std::cout << "GPU Setup*  : " << res.uploadMs << " ms (resources and pipelines, excluding device init)\n"
               << "GPU Render  : " << res.renderMs << " ms\n"
               << "VRAM Used   : " << res.vramMB << " MB\n";
   } else {
@@ -312,5 +340,37 @@ int main() {
             << (opts.memoryLimitMB > 0 ? std::to_string(opts.memoryLimitMB) + " MB" : "unlimited") << ")\n"
             << "Total Wall  : " << res.totalMs << " ms\n"
             << "===========================================\n";
+  if (opts.timings) {
+    const auto& t=res.stages;
+    std::cout << std::setprecision(3);
+    double accounted=0;
+    auto phase=[&](const char* name,double ms) {
+      std::cout << "wall_ms " << name << " " << ms << "\n";
+      accounted+=ms;
+    };
+    phase("materials",t.materialsMs);
+    phase("decode",res.loadMs);
+    phase("merge",res.packMs);
+    phase("atlas",t.atlasMs);
+    phase("details",t.detailsMs);
+    phase("bounds",t.boundsMs);
+    phase("cpu_setup",t.cpuSetupMs);
+    phase("vk_device",t.deviceMs);
+    phase("vk_textures",t.texturesMs);
+    phase("vk_world",t.voxelsMs);
+    phase("vk_entities",t.graphicsMs);
+    phase("vk_pipelines",t.pipelinesMs);
+    phase("png_init",t.pngInitMs);
+    phase("draw",t.drawMs);
+    phase("png_write",t.pngWriteMs);
+    phase("png_finish",t.pngFinishMs);
+    phase("release",t.releaseMs);
+    phase("other",res.totalMs-accounted);
+    std::cout << "wall_ms total " << res.totalMs << "\n";
+    if (opts.backend == tuff::render::Backend::Gpu)
+      std::cout << "gpu_ms compute " << t.gpuComputeMs << "\n"
+                << "gpu_ms graphics " << t.gpuGraphicsMs << "\n"
+                << "gpu_ms readback " << t.gpuReadbackMs << "\n";
+  }
   return 0;
 }

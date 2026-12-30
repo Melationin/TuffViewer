@@ -104,6 +104,27 @@ float localFluidHeight(vec4 h, vec3 p) FL_CONST {
                      : h.x + (h.w-h.x)*p.x + (h.z-h.w)*p.z;
 }
 
+// Shared by the exact voxel walk and homogeneous spans with uniform lighting.
+void absorbWater(ivec3 gv, float t0, float distanceInWater, FL_REF(TransState) ts) FL_CONST {
+    if (distanceInWater <= 0.0f || mediumAbsorption() <= 0.0f) return;
+    if (ts.firstT < 0.0f) ts.firstT = t0;
+    float absorbed = 1.0f-exp(-mediumAbsorption() * distanceInWater);
+    ts.accum += ts.remain * absorbed * resolveTint(3u,2u,65535u) * fluidLight(gv);
+    ts.remain *= 1.0f-absorbed;
+}
+
+// A glass span can reuse the previous surface only for the exact same state.
+// If it could terminate the ray, keep the original voxel, normal and hit order.
+bool skipGlassSpan(float dt, bool volume, FL_REF(TransState) ts) FL_CONST {
+    if (!volume || ts.medSigma <= 0.0f) return true;
+    float absorbed = 1.0f-exp(-ts.medSigma * dt);
+    float remain = ts.remain * (1.0f-absorbed);
+    if (remain < 0.03001f) return false;
+    ts.accum += ts.remain * (ts.medRgb * absorbed);
+    ts.remain = remain;
+    return true;
+}
+
 // Return a hit only for opaque lava. Water composites into the same front to
 // back accumulator as glass. stopT is the nearest solid model in this voxel.
 bool traceFluid(ivec3 gv, uint sid, vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy,
@@ -188,13 +209,6 @@ bool traceFluid(ivec3 gv, uint sid, vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy,
                 uv = vec2(0.25f+dot(p-vec3(0.5f),u), (1.0f-p.y)*0.5f);
             }
         }
-#ifndef __cplusplus
-        uint sprite = layer - (data & 4095u);
-        if (sprite < 2u) {
-            uint animatedLayer = ubo.maxCustomDraws[(lava ? 2u : 0u) + sprite];
-            if (animatedLayer != 0u) layer = animatedLayer;
-        }
-#endif
         vec4 texel = samplePlaneTexGrad(layer,uv,n,u,v,t,rd,rdDx,rdDy,vec2(1.0f));
         vec3 rgb = vec3(texel.x,texel.y,texel.z);
         if (lava) {
@@ -219,17 +233,14 @@ bool traceFluid(ivec3 gv, uint sid, vec3 ro, vec3 rd, vec3 rdDx, vec3 rdDy,
         ts.accum += ts.remain * (alpha*kDirShade[dir]) * rgb * light;
         ts.remain *= 1.0f-alpha;
     }
-    if (volume && !lava) {
+    if (volume && !lava && mediumAbsorption() > 0.0f) {
         float endT = stopT<t1 ? stopT : t1;
         float split = topT<endT ? topT : endT;
-        bool immersed = start.y < localFluidHeight(h,start);
+        // At a downward crossing start.y can be exactly 1. A covered cell
+        // is full even on that boundary and has no internal top intersection.
+        bool immersed = covered || start.y < localFluidHeight(h,start);
         float distanceInWater = immersed ? split-t0 : endT-split;
-        if (distanceInWater > 0.0f) {
-            if (ts.firstT < 0.0f) ts.firstT = t0;
-            float absorbed = 1.0f-exp(-0.14f * distanceInWater);
-            ts.accum += ts.remain * absorbed * resolveTint(3u,2u,65535u) * fluidLight(gv);
-            ts.remain *= 1.0f-absorbed;
-        }
+        absorbWater(gv, t0, distanceInWater, ts);
     }
     return false;
 }

@@ -9,7 +9,7 @@
 namespace dda {
 
 enum class Backend : uint8_t {
-  Gpu = 0, // Headless Vulkan 1.3 Compute DDA (1080-row band streaming, up to 64K)
+  Gpu = 0, // Headless Vulkan 1.3 Compute DDA (full-frame output, subject to device limits)
   Cpu = 1, // Pure-CPU multi-threaded DDA (zero Vulkan / zero GPU / 0 MB VRAM)
 };
 
@@ -23,11 +23,13 @@ struct CameraOverride {
 
 struct RenderOptions {
   std::filesystem::path schematicPath;      // .litematic / .schem / .nbt
-  std::filesystem::path clientJarPath;      // Minecraft client JAR for vanilla textures & models
+  std::filesystem::path clientJarPath;      // Client JAR, or empty to use the Viewer material search order
   std::filesystem::path outputPath;         // Single PNG output path (optional if fourCornersPrefix set)
   std::filesystem::path fourCornersPrefix;  // Prefix for _NE/_NW/_SW/_SE.png (optional)
   std::filesystem::path shaderDir;          // Optional override for raymarch_parallel.comp.spv directory
 
+  bool rasterDisplays = true; // Rasterize entities, including block displays. False selects BVH.
+  bool entityHardwareRT = false; // Request Vulkan Ray Query for BVH entities only.
   Backend backend = Backend::Gpu;
   uint32_t width = 3840;
   uint32_t height = 2160;
@@ -44,6 +46,20 @@ struct RenderOptions {
   float timeOfDay = 0.25f;                  // 0.25 = bright noon
   size_t memoryLimitMB = 4096;              // Soft/hard process RAM budget in MB (default 4 GB; 0 = unlimited)
   std::optional<CameraOverride> cameraOverride;
+  bool showEntities = true;
+  bool showSigns = true;
+  bool transparent = false;
+  uint32_t pathSamples = 0; // 0 selects DDA. GPU path tracing accepts 1..4096.
+  bool denoise = true;
+  bool timings = false; // Collect a stage breakdown using the regular render pipelines.
+};
+
+struct RenderTimings {
+  // Disjoint wall times. GPU timestamps below are nested in drawMs.
+  double materialsMs=0, atlasMs=0, detailsMs=0, boundsMs=0;
+  double cpuSetupMs=0, deviceMs=0, texturesMs=0, voxelsMs=0, graphicsMs=0, pipelinesMs=0;
+  double pngInitMs=0, drawMs=0, pngWriteMs=0, pngFinishMs=0, releaseMs=0;
+  double gpuComputeMs=0, gpuGraphicsMs=0, gpuReadbackMs=0;
 };
 
 struct RenderResult {
@@ -71,6 +87,7 @@ struct RenderResult {
   double ramAfterFreeMB = 0.0;
   double peakRamMB = 0.0;
   std::vector<std::filesystem::path> outputFiles;
+  RenderTimings stages;
 };
 
 // Loads a schematic (.litematic / .schem / .nbt), packs a paletted 2-level sparse DDA grid,

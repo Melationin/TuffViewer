@@ -14,21 +14,22 @@ namespace tuff::vkc {
 struct CpuSnapshotStats {
   uint32_t threadCount = 0;
   double totalCpuRenderMs = 0.0;
-  double totalSaveMs = 0.0;
 };
 
-// Pure-CPU multi-threaded 2-level sparse DDA snapshot renderer (zero Vulkan / zero GPU).
-// Visually matches raymarch_snapshot.comp (perspective + ortho, 1x/2x2/4x4 SSAA, custom AABBs,
-// cross plants, translucent water/glass, 4-corner smooth AO, lightmap, optional sun shadows).
-bool runCpuRaymarchSnapshots(
-    const AssetPack& assets,
-    const RaymarchWorldData& rmWorld,
-    const std::array<uint8_t, 16 * 16 * 4>& lightmapRgba,
-    const HeadlessSnapshotConfig& cfg,
-    const std::vector<SnapshotView>& views,
-    CpuSnapshotStats& outStats,
-    std::string& outError,
-    uint32_t maxThreads = 0,
-    std::vector<uint8_t>* rgba = nullptr);
+// World-dependent acceleration survives changes of camera and resolution.
+struct CpuSceneCache {
+  struct Impl;
+  std::unique_ptr<Impl> data;
+  CpuSceneCache(const RaymarchWorldData&,const AssetPack&,const EntityRenderScene*, unsigned threads=0);
+  ~CpuSceneCache();
+};
+
+void composeBackground(const HeadlessSnapshotConfig&, const SnapshotView&,
+                       const uint8_t* foreground, uint8_t* output);
+
+bool drawCpuFrame(const AssetPack&, const RaymarchWorldData&,
+    const std::array<uint8_t,16*16*4>& lightmap, const HeadlessSnapshotConfig&,
+    const SnapshotView&, const CpuSceneCache&, CpuSnapshotStats&, std::string& error,
+    std::vector<uint8_t>& rgba, uint32_t maxThreads=0);
 
 } // namespace tuff::vkc

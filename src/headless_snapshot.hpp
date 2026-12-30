@@ -3,12 +3,16 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cmath>
+#include <limits>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "assets.hpp"
+
+namespace dda { struct RenderTimings; }
 #include "load_progress.hpp"
 #include "entity_types.hpp"
 #include "vk_types.hpp"
@@ -53,11 +57,16 @@ struct HeadlessSnapshotConfig {
   uint32_t bounceRange = 8;
   float bounceStrength = 0.75f;
   bool volumetricTranslucent = false;
+  float mediumTransmission = .98f; // Interior transmittance per block, excluding the surface.
+  float mediumAbsorption() const {
+    // exp(-sigma * distance) = transmission ^ distance. Only integrate positive distances.
+    if (mediumTransmission <= 0.f) return std::numeric_limits<float>::infinity();
+    return mediumTransmission < 1.f ? -std::log(mediumTransmission) : 0.f;
+  }
   // Optional tile in a larger image. A zero canvas size uses the current frame.
   uint32_t canvasWidth = 0, canvasHeight = 0, tileX = 0, tileY = 0;
   bool overrideSky = false;
   uint32_t backgroundRgba = 0xff000000u;
-  std::array<uint32_t,4> fluidLayers{};
   bool filterGlass = false;
   bool showEntities = true, showSigns = true;
   // A viewer pass reuses the previous output only for an unchanged view.
@@ -78,6 +87,8 @@ struct HeadlessSnapshotStats {
   double totalGpuRenderMs = 0.0;
   // Per-frame workload, including all separately fenced submissions.
   bool rayQueryAvailable=false;
+  bool entityHardwareRT=false;
+  uint32_t displayRayGroups=0; // Groups actually queried by the selected pipeline.
   double rtMeshMs=0, rtBuildMs=0, rtResident=0, rtPeak=0;
   uint64_t rtTriangles=0;
   double oidnMs = 0;
@@ -87,6 +98,7 @@ struct HeadlessSnapshotStats {
   bool shaderClock = false;
   uint32_t computeSubmits = 0, entitySubmits = 0;
   uint64_t entityTriangles = 0;
+  uint32_t entityBvhInstances = 0;
   bool reusedEntities = false;
   double totalSaveMs = 0.0;
   double vramUsedMB = 0.0;
@@ -107,24 +119,15 @@ class GpuRaymarch {
   bool upload(const AssetPack& assets, RaymarchWorldData& world,
               const std::array<uint8_t, 16 * 16 * 4>& lightmap,
               const HeadlessSnapshotConfig& capacity, HeadlessSnapshotStats& stats,
-              std::string& error, EntityRenderScene* details = nullptr, LoadProgress progress = {});
+              std::string& error, EntityRenderScene* details = nullptr, LoadProgress progress = {},
+              dda::RenderTimings* timings = nullptr);
   // Pass pixels for a complete frame. RGBA remains valid until the next draw.
-  // Without pixels the view is streamed to its PNG file.
   bool draw(const HeadlessSnapshotConfig& cfg, const SnapshotView& view,
-            HeadlessSnapshotStats& stats, std::string& error, const uint8_t** pixels = nullptr);
+            HeadlessSnapshotStats& stats, std::string& error, const uint8_t** pixels);
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
-
-bool runHeadlessRaymarchSnapshots(
-    const AssetPack& assets,
-    RaymarchWorldData& rmWorld,
-    const std::array<uint8_t, 16 * 16 * 4>& lightmapRgba,
-    const HeadlessSnapshotConfig& cfg,
-    const std::vector<SnapshotView>& views,
-    HeadlessSnapshotStats& outStats,
-    std::string& outError);
 
 } // namespace tuff::vkc

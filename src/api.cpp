@@ -25,14 +25,18 @@
 #include <vector>
 
 #include "assets.hpp"
+#include "material_source.hpp"
 #include "texture_decode_scope.hpp"
-#include "cpu_snapshot.hpp"
+#include "tuff_render.hpp"
+#include "render_timer.hpp"
 #include "headless_snapshot.hpp"
 #include "model_baker.hpp"
 #include "scene.hpp"
 #include "schematic_loader.hpp"
 #include "streaming_litematic.hpp"
 #include "vk_types.hpp"
+
+#include "display_transform.hpp"
 
 namespace dda {
 namespace {
@@ -73,15 +77,6 @@ inline int32_t signExtend21(uint64_t v) {
   v &= 0x1FFFFFULL;
   if (v & 0x100000ULL) v |= ~0x1FFFFFULL;
   return static_cast<int32_t>(v);
-}
-
-void buildFullbrightLightmap(std::array<uint8_t, 16 * 16 * 4>& out) {
-  for (int i = 0; i < 256; ++i) {
-    out[static_cast<size_t>(i) * 4u + 0u] = 255u;
-    out[static_cast<size_t>(i) * 4u + 1u] = 255u;
-    out[static_cast<size_t>(i) * 4u + 2u] = 255u;
-    out[static_cast<size_t>(i) * 4u + 3u] = 255u;
-  }
 }
 
 void computeCameraBasis(const CameraPose& cam,
@@ -526,6 +521,7 @@ bool buildRaymarchFromSchematic(LoadedSchematic& sch,
 bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult, std::string& outError,
                bool withDetails, ModelBaker* preparedBaker, uint32_t maxDecodeWorkers, LoadProgress progress) {
   outResult = {};
+  tuff::render::StageClock timer;
   progress.set(LoadProgress::Resources);
 
   if (opts.schematicPath.empty()) {
@@ -535,22 +531,11 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
 
   std::filesystem::path jarPath = opts.clientJarPath;
   if (!preparedBaker && jarPath.empty()) {
-    // Try %APPDATA%\.minecraft\versions\*\*.jar if user did not pass --jar
-    std::error_code ec;
-    wchar_t appData[MAX_PATH]{};
-    const DWORD len = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-      const std::filesystem::path verDir = std::filesystem::path(appData) / L".minecraft" / L"versions";
-      if (std::filesystem::is_directory(verDir, ec)) {
-        for (const auto& entry : std::filesystem::directory_iterator(verDir, ec)) {
-          if (!entry.is_directory(ec)) continue;
-          const auto cand = entry.path() / (entry.path().filename().wstring() + L".jar");
-          if (std::filesystem::is_regular_file(cand, ec)) {
-            jarPath = cand;
-            break;
-          }
-        }
-      }
+    try {
+      jarPath = tuff::vkc::findJar(tuff::vkc::moduleDirectory(nullptr));
+    } catch (const std::exception& ex) {
+      outError = ex.what();
+      return false;
     }
   }
 
@@ -577,6 +562,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
   std::vector<SchematicEntity> entities;
   std::vector<SchematicBlockDetail> signs;
   const std::wstring schExt = lowerExt(opts.schematicPath);
+  outResult.stages.materialsMs=timer.lap();
   progress.set(LoadProgress::Decode);
   if (schExt == L".litematic") {
     StreamingLitematicMeta sMeta;
@@ -608,7 +594,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
     if (progress.percent) report = [progress](const char*, float fraction, uint64_t, uint64_t) {
       progress.fraction(LoadProgress::Decode, LoadProgress::Merge, fraction);
     };
-    if (!loadSchematicFile(opts.schematicPath, *baker, sch, schErr, report)) {
+    if (!loadSchematicFile(opts.schematicPath, *baker, sch, schErr, report, nullptr, progress.input)) {
       outError = "Failed to load schematic: " + schErr;
       return false;
     }
@@ -640,6 +626,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
     outResult.packMs = std::chrono::duration<double, std::milli>(packEnd - packStart).count();
   }
 
+  timer.lap(); // Load and grid merge are timed by the format-specific reader.
   progress.set(LoadProgress::Atlas);
   if (withDetails && !entities.empty()) preInternEntityBlockStates(entities,*baker);
   // Block-state IDs do not encode pot decorations. Conservatively keep the
@@ -649,10 +636,11 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
           return id.ends_with("_pottery_sherd");
         });
       })) baker->bakePlainPotSides();
-  assets = baker->finalizeAssetPack(withDetails);
+  assets = baker->finalizeAssetPack();
+  outResult.stages.atlasMs=timer.lap();
   if (withDetails && (!entities.empty() || hasAnyInstancedBlock(*baker))) {
     scene.details = buildEntityRenderScene(entities, signs, rmData, *baker, assets,
-        (double(bMinX)+bMaxX+1)/2, (double(bMinY)+bMaxY+1)/2, (double(bMinZ)+bMaxZ+1)/2, progress);
+        (double(bMinX)+bMaxX+1)/2, (double(bMinY)+bMaxY+1)/2, (double(bMinZ)+bMaxZ+1)/2, progress, opts.rasterDisplays, opts.entityHardwareRT);
     // The instanced pass owns the entire sign, including its post and glyphs.
     for (size_t sid=0; sid<assets.blockInfos.size(); ++sid)
       if (baker->blockNameOf(uint16_t(sid)).ends_with("_sign")) {
@@ -662,6 +650,7 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
             ? assets.blockInfos[static_cast<size_t>(RenderBlockId::Water)] : BlockRenderInfo{};
       }
   }
+  outResult.stages.detailsMs=timer.lap();
   progress.set(LoadProgress::Bounds);
   owned.reset();
   outResult.brickCount = rmData.brickCount;
@@ -737,27 +726,42 @@ bool loadScene(const RenderOptions& opts, Scene& scene, RenderResult& outResult,
   if (withDetails && !entities.empty()) {
     for (const auto& e : entities) {
       if (e.invisible || std::abs(e.x)>3e7 || std::abs(e.y)>3e7 || std::abs(e.z)>3e7) continue;
+      if (e.id=="minecraft:block_display" || e.id=="block_display") {
+        const auto tr=displayTransform(e);
+        const auto mid=glm::dvec3(e.x,e.y,e.z)+glm::dvec3(tr*glm::vec4(.5f,.5f,.5f,1));
+        const glm::dvec3 half(displayExtent(tr));
+        if (!glm::all(glm::lessThan(glm::abs(mid)+half,glm::dvec3(1e8)))) continue;
+        const glm::ivec3 lo(glm::floor(mid-half)), hi(glm::ceil(mid+half));
+        bMinX=std::min(bMinX,lo.x); bMaxX=std::max(bMaxX,hi.x-1);
+        bMinY=std::min(bMinY,lo.y); bMaxY=std::max(bMaxY,hi.y-1);
+        bMinZ=std::min(bMinZ,lo.z); bMaxZ=std::max(bMaxZ,hi.z-1);
+        continue;
+      }
       const int x = int(std::floor(e.x)), y = int(std::floor(e.y)), z = int(std::floor(e.z));
       bMinX = std::min(bMinX, x-1); bMaxX = std::max(bMaxX, x+1);
       bMinY = std::min(bMinY, y);   bMaxY = std::max(bMaxY, y+2);
       bMinZ = std::min(bMinZ, z-1); bMaxZ = std::max(bMaxZ, z+1);
     }
   }
+  outResult.stages.boundsMs=timer.lap();
   return true;
 }
 
-bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::string& outError) {
+bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::string& outError) try {
   const auto wallStart = std::chrono::steady_clock::now();
   if (opts.outputPath.empty() && opts.fourCornersPrefix.empty()) {
     outResult = {};
     outError = "Specify outputPath and/or fourCornersPrefix.";
     return false;
   }
-  Scene scene;
-  if (!loadScene(opts, scene, outResult, outError)) return false;
-  const auto& [bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ] = scene.bounds;
-  auto& rmData = scene.world;
-  auto& assets = scene.assets;
+  outResult = {};
+  if (opts.pathSamples > 4096 || (opts.pathSamples && opts.backend == Backend::Cpu)) {
+    outError = "Path tracing requires GPU and 1..4096 samples.";
+    return false;
+  }
+  auto renderer = std::make_unique<tuff::render::Renderer>(opts,false,false,LoadProgress{},opts.pathSamples!=0);
+  outResult = renderer->info;
+  const auto& [bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ] = renderer->bounds;
   const uint32_t snapW = std::max(64u, opts.width);
   const uint32_t snapH = std::max(64u, opts.height);
   const float fovDeg = std::clamp(opts.fovDeg, 1.0f, 140.0f);
@@ -852,56 +856,51 @@ bool renderSchematic(const RenderOptions& opts, RenderResult& outResult, std::st
   snapCfg.width = snapW;
   snapCfg.height = snapH;
   snapCfg.ssaa = (opts.ssaa >= 4u) ? 4u : ((opts.ssaa == 2u) ? 2u : 1u);
-  snapCfg.timeOfDay = opts.timeOfDay;
-  snapCfg.enableSunShadow = opts.sunShadow;
-  snapCfg.volumetricTranslucent = opts.volumetricTranslucent;
+  tuff::render::Quality quality;
+  quality.timeOfDay = quality.pathTime = opts.timeOfDay;
+  quality.shadows = opts.sunShadow;
+  quality.volumetricTranslucent = opts.volumetricTranslucent;
+  quality.entities = opts.showEntities;
+  quality.signs = opts.showSigns;
+  quality.rayTracing = opts.pathSamples != 0;
+  quality.denoise = quality.hasOidn && opts.denoise;
+  if (opts.transparent) quality.background = quality.Transparent;
+  quality.apply(snapCfg);
   snapCfg.slice.enabled = opts.sliceEnabled;
   snapCfg.slice.minY = opts.sliceMinY;
   snapCfg.slice.maxY = opts.sliceMaxY;
-  snapCfg.shaderDir = opts.shaderDir;
-
-  std::array<uint8_t, 16 * 16 * 4> lightmapRgba{};
-  buildFullbrightLightmap(lightmapRgba);
 
   outResult.width = snapW;
   outResult.height = snapH;
   outResult.viewCount = static_cast<uint32_t>(views.size());
-
-  if (opts.backend == Backend::Cpu) {
-    const uint64_t rgbaBytes = uint64_t(snapW) * snapH * 4;
-    if (opts.memoryLimitMB && rgbaBytes > uint64_t(opts.memoryLimitMB) * 1024 * 1024) {
-      outError = "Full CPU image exceeds --max-ram. Reduce the resolution or increase the budget.";
+  for (const auto& view : views) {
+    tuff::render::ExportProgress progress;
+    if (!renderer->exportPng(snapCfg,view,opts.pathSamples,view.outputPath,progress)) {
+      outError = "Render cancelled.";
       return false;
     }
-    CpuSnapshotStats cpuStats{};
-    if (!runCpuRaymarchSnapshots(assets, rmData, lightmapRgba, snapCfg, views, cpuStats, outError)) {
-      return false;
-    }
-    outResult.deviceName = "Pure CPU (" + std::to_string(cpuStats.threadCount) + " threads)";
-    outResult.cpuThreads = cpuStats.threadCount;
-    outResult.renderMs = cpuStats.totalCpuRenderMs;
-    outResult.saveMs = cpuStats.totalSaveMs;
-    outResult.ramRenderMB = queryProcessRamMB();
-    rmData.clearCpuData();
-    outResult.ramAfterFreeMB = queryProcessRamMB();
-  } else {
-    HeadlessSnapshotStats gpuStats{};
-    if (!runHeadlessRaymarchSnapshots(assets, rmData, lightmapRgba, snapCfg, views, gpuStats, outError)) {
-      return false;
-    }
-    outResult.deviceName = gpuStats.gpuName;
-    outResult.uploadMs = gpuStats.uploadMs;
-    outResult.renderMs = gpuStats.totalGpuRenderMs;
-    outResult.saveMs = gpuStats.totalSaveMs;
-    outResult.vramMB = gpuStats.vramUsedMB;
-    outResult.ramRenderMB = queryProcessRamMB();
-    outResult.ramAfterFreeMB = outResult.ramRenderMB;
   }
-
+  const auto& stats = renderer->stats;
+  outResult.cpuThreads = renderer->cpuThreads;
+  outResult.deviceName = renderer->onCpu() ?
+      "Pure CPU (" + std::to_string(renderer->cpuThreads) + " threads)" : stats.gpuName;
+  outResult.renderMs = renderer->onCpu() ? renderer->cpuMs : stats.totalGpuRenderMs;
+  outResult.uploadMs = stats.uploadMs;
+  outResult.saveMs = stats.totalSaveMs;
+  outResult.vramMB = stats.vramUsedMB;
+  outResult.ramRenderMB = queryProcessRamMB();
+  outResult.stages=renderer->info.stages;
+  tuff::render::StageClock release;
+  renderer.reset();
+  outResult.stages.releaseMs=release.lap();
+  outResult.ramAfterFreeMB = queryProcessRamMB();
   outResult.peakRamMB = queryPeakProcessRamMB();
   const auto wallEnd = std::chrono::steady_clock::now();
   outResult.totalMs = std::chrono::duration<double, std::milli>(wallEnd - wallStart).count();
   return true;
+} catch (const std::exception& e) {
+  outError = e.what();
+  return false;
 }
 
 } // namespace dda

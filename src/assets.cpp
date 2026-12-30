@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -103,38 +104,38 @@ uint32_t readU32LE(const uint8_t* p) {
 
 } // namespace
 
+void JarArchive::Unmap::operator()(const uint8_t* view) const noexcept {
+  UnmapViewOfFile(view);
+}
+
 bool JarArchive::open(const std::filesystem::path& jarPath) {
-  std::lock_guard<std::mutex> lock(fileMutex_);
+  std::unique_lock lock(fileMutex_);
   entries_.clear();
   jarPath_.clear();
-  file_.close();
-  if (jarPath.empty()) {
-    return false;
-  }
+  view_.reset();
+  viewSize_ = 0;
+  if (jarPath.empty()) return false;
 
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(jarPath, ec)) {
-    return false;
+  // Keep a read-only snapshot of the archive. Mapping is demand-paged:
+  // opening a pack does not read every texture or retain a second JAR copy.
+  HANDLE file = CreateFileW(jarPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER length{};
+  HANDLE mapping = nullptr;
+  if (GetFileSizeEx(file, &length) && length.QuadPart >= 22 &&
+      static_cast<uint64_t>(length.QuadPart) <= SIZE_MAX) {
+    mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
   }
+  CloseHandle(file);
+  if (!mapping) return false;
+  View mapped(static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)));
+  CloseHandle(mapping);
+  if (!mapped) return false;
 
-  file_.open(jarPath, std::ios::binary | std::ios::ate);
-  if (!file_.is_open()) {
-    return false;
-  }
-  jarPath_ = jarPath;
-
-  const std::streamoff sizeOff = file_.tellg();
-  if (sizeOff < 22) {
-    return false;
-  }
-  const uint64_t fileSize = static_cast<uint64_t>(sizeOff);
-
-  const uint64_t tailSize = std::min<uint64_t>(fileSize, 65535u + 22u);
-  std::vector<uint8_t> tail(static_cast<size_t>(tailSize));
-  file_.seekg(static_cast<std::streamoff>(fileSize - tailSize), std::ios::beg);
-  if (!file_.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tailSize))) {
-    return false;
-  }
+  const size_t fileSize = static_cast<size_t>(length.QuadPart);
+  const std::span<const uint8_t> bytes(mapped.get(), fileSize);
+  const auto tail = bytes.last(std::min<size_t>(fileSize, 65535u + 22u));
 
   size_t eocdPos = SIZE_MAX;
   for (size_t i = tail.size() - 22 + 1; i-- > 0;) {
@@ -157,17 +158,14 @@ bool JarArchive::open(const std::filesystem::path& jarPath) {
     return false;
   }
 
-  std::vector<uint8_t> cd(cdSize);
-  file_.seekg(static_cast<std::streamoff>(cdOffset), std::ios::beg);
-  if (!file_.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cdSize))) {
-    return false;
-  }
-
+  const auto cd = bytes.subspan(cdOffset, cdSize);
+  decltype(entries_) entries;
   size_t cursor = 0;
-  for (uint16_t idx = 0; idx < totalEntries && cursor + 46 <= cd.size(); ++idx) {
+  for (uint16_t idx = 0; idx < totalEntries; ++idx) {
+    if (cd.size() - cursor < 46) return false;
     const uint8_t* rec = cd.data() + cursor;
     if (readU32LE(rec) != 0x02014b50u) {
-      break;
+      return false;
     }
     const uint16_t method = readU16LE(rec + 10);
     const uint32_t compSize = readU32LE(rec + 20);
@@ -177,9 +175,9 @@ bool JarArchive::open(const std::filesystem::path& jarPath) {
     const uint16_t commentLen = readU16LE(rec + 32);
     const uint32_t localOffset = readU32LE(rec + 42);
 
-    const size_t nextCursor = cursor + 46u + nameLen + extraLen + commentLen;
-    if (nextCursor > cd.size()) {
-      break;
+    const size_t recordSize = 46u + nameLen + extraLen + commentLen;
+    if (recordSize > cd.size() - cursor) {
+      return false;
     }
 
     const std::string_view name(reinterpret_cast<const char*>(rec + 46), nameLen);
@@ -188,50 +186,43 @@ bool JarArchive::open(const std::filesystem::path& jarPath) {
         name.starts_with("assets/minecraft/blockstates/") ||
         name.starts_with("assets/minecraft/models/block/") ||
         name.starts_with("assets/minecraft/lang/")) {
-      entries_.emplace(std::string(name), ZipEntry{method, compSize, uncompSize, localOffset});
+      entries.emplace(std::string(name), ZipEntry{method, compSize, uncompSize, localOffset});
     }
-    cursor = nextCursor;
+    cursor += recordSize;
   }
 
-  return !entries_.empty();
+  if (entries.empty()) return false;
+  jarPath_ = jarPath;
+  view_ = std::move(mapped);
+  viewSize_ = fileSize;
+  entries_ = std::move(entries);
+  return true;
 }
 
 bool JarArchive::hasEntry(const std::string& name) const {
+  std::shared_lock lock(fileMutex_);
   return entries_.find(name) != entries_.end();
 }
 
 bool JarArchive::readEntry(const std::string& name, std::vector<uint8_t>& outBytes) const {
-  std::lock_guard<std::mutex> lock(fileMutex_);
+  std::shared_lock lock(fileMutex_);
   auto it = entries_.find(name);
-  if (it == entries_.end() || !file_.is_open()) {
-    return false;
-  }
+  if (it == entries_.end()) return false;
   const ZipEntry& e = it->second;
 
-  uint8_t localHdr[30]{};
-  file_.seekg(static_cast<std::streamoff>(e.localHeaderOffset), std::ios::beg);
-  if (!file_.read(reinterpret_cast<char*>(localHdr), 30)) {
-    return false;
-  }
-  if (readU32LE(localHdr) != 0x04034b50u) {
-    return false;
-  }
-  const uint16_t localNameLen = readU16LE(localHdr + 26);
-  const uint16_t localExtraLen = readU16LE(localHdr + 28);
-
-  const std::streamoff dataOffset =
-      static_cast<std::streamoff>(e.localHeaderOffset) + 30 + localNameLen + localExtraLen;
-  file_.seekg(dataOffset, std::ios::beg);
-
-  std::vector<uint8_t> comp(e.compressedSize);
-  if (e.compressedSize > 0 &&
-      !file_.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(e.compressedSize))) {
-    return false;
-  }
-
+  // Read local headers only for requested entries. The local extra-field
+  // length may differ from the central directory, including in valid packs.
+  const uint64_t header = e.localHeaderOffset;
+  if (header + 30 > viewSize_) return false;
+  const auto* local = view_.get() + header;
+  if (readU32LE(local) != 0x04034b50u || readU16LE(local + 8) != e.method) return false;
+  const uint64_t offset = header + 30 + readU16LE(local + 26) + readU16LE(local + 28);
+  if (offset + e.compressedSize > viewSize_) return false;
+  const auto* compressed = view_.get() + offset;
   if (e.method == 0) {
-    outBytes = std::move(comp);
-    return outBytes.size() == e.uncompressedSize;
+    if (e.compressedSize != e.uncompressedSize) return false;
+    outBytes.assign(compressed, compressed + e.compressedSize);
+    return true;
   }
   if (e.method != 8) {
     return false;
@@ -239,8 +230,8 @@ bool JarArchive::readEntry(const std::string& name, std::vector<uint8_t>& outByt
 
   outBytes.resize(e.uncompressedSize);
   ZStream zs{};
-  zs.next_in = zInPtr(comp.data());
-  zs.avail_in = static_cast<ZAvail>(comp.size());
+  zs.next_in = zInPtr(compressed);
+  zs.avail_in = static_cast<ZAvail>(e.compressedSize);
   zs.next_out = zOutPtr(outBytes.data());
   zs.avail_out = static_cast<ZAvail>(outBytes.size());
 

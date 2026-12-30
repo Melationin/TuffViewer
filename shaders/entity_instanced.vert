@@ -27,6 +27,7 @@ layout(push_constant) uniform EntityDrawPC {
     float bandBiasY;
     uint bandRows;
     uint flags;
+    uint reverseEnd;
 } pc;
 
 layout(location = 0) in vec3 inPos;
@@ -42,7 +43,8 @@ layout(location = 5) flat out uint vFlags;
 layout(location = 6) flat out vec4 vUvRect;
 
 void main() {
-    uvec4 placement = records[gl_InstanceIndex];
+    uint index = uint(gl_InstanceIndex);
+    uvec4 placement = records[pc.reverseEnd != 0u ? pc.reverseEnd - 1u - index : index];
     uint base = placement.w;
     vec4 uvRect = uintBitsToFloat(records[base+3u]);
     uvec4 material = records[base+4u];

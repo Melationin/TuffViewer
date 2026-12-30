@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <cmath>
+#include <glm/gtc/quaternion.hpp>
 #include "entity_types.hpp"
 #include "nbt_stream.hpp"
 #include "json_lite.hpp"
@@ -46,6 +47,75 @@ void readFloat3List(auto& s, uint8_t tagType, std::array<float, 3>& out) {
       s.skipPayload(et, 5);
     }
   }
+}
+
+// Display transformation codec accepts either a row-major matrix or
+// translation * left rotation * scale * right rotation (quaternions XYZW).
+template<size_t N>
+bool readDisplayList(auto& s, uint8_t type, std::array<float,N>& values) {
+  if (type!=9) { s.skipPayload(type,5); return false; }
+  const auto elem=s.readU8();
+  const auto count=s.readI32();
+  if (count<0) throw NbtStreamError("Negative transformation length");
+  bool valid=count==int32_t(N) && elem>=1 && elem<=6;
+  for (int32_t i=0;i<count;++i) {
+    if (!valid) { s.skipPayload(elem,6); continue; }
+    values[i]=float(readNbtNumber(s,elem));
+    valid=std::isfinite(values[i]);
+  }
+  return valid;
+}
+
+inline bool readDisplayRotation(auto& s, uint8_t type, glm::quat& q) {
+  if (type==10) {
+    std::array<float,3> axis{};
+    float angle=0;
+    bool hasAngle=false, hasAxis=false;
+    std::string key;
+    while (auto t=s.readU8()) {
+      s.readString(key);
+      if (key=="axis") hasAxis=readDisplayList(s,t,axis);
+      else if (key=="angle" && t<=6) { angle=float(readNbtNumber(s,t)); hasAngle=true; }
+      else s.skipPayload(t,6);
+    }
+    glm::vec3 v(axis[0],axis[1],axis[2]);
+    if (!hasAxis || !hasAngle || !std::isfinite(angle) || !(glm::length(v)>0)) return false;
+    q=glm::angleAxis(angle,glm::normalize(v));
+  } else {
+    std::array<float,4> a{};
+    if (!readDisplayList(s,type,a)) return false;
+    q=glm::quat(a[3],a[0],a[1],a[2]);
+  }
+  const float len=glm::length(q);
+  if (!(len>0) || !std::isfinite(len)) return false;
+  q/=len;
+  return true;
+}
+
+inline bool readDisplayTransform(auto& s, uint8_t type, std::array<float,16>& m) {
+  if (type!=10) return readDisplayList(s,type,m);
+  std::array<float,3> translation{}, scale{1,1,1};
+  glm::quat left(1,0,0,0), right(1,0,0,0);
+  std::string key;
+  bool valid=true;
+  while (auto t=s.readU8()) {
+    s.readString(key);
+    if (key=="translation") valid &= readDisplayList(s,t,translation);
+    else if (key=="scale") valid &= readDisplayList(s,t,scale);
+    else if (key=="left_rotation") valid &= readDisplayRotation(s,t,left);
+    else if (key=="right_rotation") valid &= readDisplayRotation(s,t,right);
+    else s.skipPayload(t,5);
+  }
+  if (!valid) return false;
+  auto linear=glm::mat3_cast(left);
+  for (int i=0;i<3;++i) linear[i]*=scale[i];
+  linear*=glm::mat3_cast(right);
+  for (int r=0;r<3;++r) {
+    for (int c=0;c<3;++c) m[4*r+c]=linear[c][r];
+    m[4*r+3]=translation[r];
+  }
+  m[12]=m[13]=m[14]=0; m[15]=1;
+  return true;
 }
 
 template<class Reader>
@@ -211,37 +281,25 @@ bool parseEntityCompound(Reader& s,
     } else if (keyBuf == "Fuel" && StreamNbt::isIntType(t)) {
       out.cartHasFuel = s.readIntByType(t)>0;
     } else if ((keyBuf == "block_state" || keyBuf == "BlockState" || keyBuf == "DisplayState") && t == 10u) {
-      const bool cart = keyBuf == "DisplayState";
       while (true) {
         const uint8_t bt = s.readU8();
         if (bt == 0u) break;
         s.readString(keyBuf);
         if (keyBuf == "Name" && bt == 8u) {
           s.readString(out.blockStateName);
-        } else if (cart && keyBuf == "Properties" && bt == 10u) {
+        } else if (keyBuf == "Properties" && bt == 10u) {
           while (auto pt=s.readU8()) {
             s.readString(keyBuf);
             if (pt!=8u) { s.skipPayload(pt,5); continue; }
             s.readString(valBuf);
-            out.cartDisplayProperties.emplace_back(keyBuf,valBuf);
+            out.blockStateProperties.emplace_back(keyBuf,valBuf);
           }
         } else {
           s.skipPayload(bt, 4);
         }
       }
-    } else if (keyBuf == "transformation" && t == 9u) {
-      const uint8_t et = s.readU8();
-      const int32_t cnt = s.readI32();
-      if (cnt < 0) throw NbtStreamError("Negative transformation length");
-      for (int32_t i = 0; i < cnt; ++i) {
-        if (et >= 1u && et <= 6u) {
-          const double v = readNbtNumber(s, et);
-          if (i < 16) out.displayTransform[static_cast<size_t>(i)] = static_cast<float>(v);
-        } else {
-          s.skipPayload(et, 4);
-        }
-      }
-      if (cnt == 16) out.hasDisplayTransform = true;
+    } else if (keyBuf == "transformation" && (t == 9u || t == 10u)) {
+      out.hasDisplayTransform=readDisplayTransform(s,t,out.displayTransform);
     } else {
       s.skipPayload(t, 3);
     }

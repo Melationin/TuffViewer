@@ -3,7 +3,8 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <memory>
+#include <shared_mutex>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -41,8 +42,6 @@ struct BiomeColormapData {
 struct AssetPack {
   TextureAtlasArray blockTextures;
   bool hasFluids = true; // Generic packs may be used with arbitrary worlds.
-  // Per-tick atlas indices for water still/flow and lava still/flow.
-  std::array<std::vector<uint32_t>,4> fluidFrames;
   std::vector<BlockRenderInfo> blockInfos; // indexed by runtime block state ID (0 = air)
   std::vector<BakedQuadGpu> bakedQuads;    // template quads for RL_CustomModel
   std::vector<RaymarchBoxGpu> raymarchBoxes; // local [0..1] AABBs for experimental DDA raymarcher
@@ -60,8 +59,8 @@ struct AssetPack {
 class JarArchive {
 public:
   bool open(const std::filesystem::path& jarPath);
-  bool isOpen() const { return !entries_.empty(); }
-  const std::filesystem::path& jarPath() const { return jarPath_; }
+  bool isOpen() const { std::shared_lock lock(fileMutex_); return !entries_.empty(); }
+  std::filesystem::path jarPath() const { std::shared_lock lock(fileMutex_); return jarPath_; }
   bool hasEntry(const std::string& name) const;
   bool readEntry(const std::string& name, std::vector<uint8_t>& outBytes) const;
   bool readEntryText(const std::string& name, std::string& outText) const;
@@ -75,8 +74,11 @@ private:
   };
 
   std::filesystem::path jarPath_;
-  mutable std::mutex fileMutex_;
-  mutable std::ifstream file_;
+  struct Unmap { void operator()(const uint8_t* view) const noexcept; };
+  using View = std::unique_ptr<const uint8_t, Unmap>;
+  mutable std::shared_mutex fileMutex_;
+  View view_;
+  size_t viewSize_ = 0;
   std::unordered_map<std::string, ZipEntry> entries_;
 };
 

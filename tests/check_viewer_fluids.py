@@ -25,7 +25,7 @@ def render(name, cells, mode="--fluid"):
     shutil.copyfile("fit.png", name + ".png")
     if mode == "--fluid":
         # Both files are written by the same WIC encoder at the same sample positions.
-        assert Path("flow-next.png").read_bytes() == Path("flow-export.png").read_bytes(), name
+        assert Path("flow-static.png").read_bytes() == Path("flow-export.png").read_bytes(), name
     return Path("fit.png").read_bytes()
 
 
@@ -77,4 +77,4 @@ if __name__ == "__main__":
     dry = render("dry", stairs("false"), "--quality")
     assert wet != dry
     render("waterfalls", falls())
-    print("PASS fluid levels, waterlogging, lava, animation, pause and tiled export")
+    print("PASS fluid levels, waterlogging, lava, static textures and PNG export")

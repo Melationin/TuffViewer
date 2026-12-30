@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <imm.h>
 #include <dwmapi.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -26,6 +27,7 @@ void setPreviewBorder(HWND window, bool minimal) {
 
 struct Input {
   HWND window{};
+  HIMC savedIme{};
   bool locked = false, focused = false;
   bool minimal = false;
   float scale = 1.f;
@@ -42,6 +44,7 @@ struct Input {
     dragButton = -1;
     if (!locked) return;
     locked = false;
+    if (savedIme) ImmAssociateContext(window, std::exchange(savedIme, nullptr));
     ClipCursor(nullptr);
     SetCursorPos(saved.x, saved.y);
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -57,7 +60,12 @@ struct Input {
     ClientToScreen(window, &center);
     RECT clip{center.x, center.y, center.x+1, center.y+1};
     locked = ClipCursor(&clip) != FALSE;
-    if (locked) SetCursor(nullptr);
+    if (locked) {
+      // Shift is a flight control. Detach only this window's IME, without
+      // changing the conversion mode shared with other windows.
+      savedIme = ImmAssociateContext(window, nullptr);
+      SetCursor(nullptr);
+    }
   }
 
   ~Input() { unlock(); }
@@ -223,6 +231,10 @@ struct Viewer : ProjectionSession {
   Input& input;
   Display& display;
   fs::path jar, shaderDir;
+  static constexpr bool defaultEntityBvh = true;
+  bool cpu = false;
+  bool entityBvh = defaultEntityBvh;
+  bool entityHardwareRT = false;
   Camera camera;
   std::optional<Camera> orbitBeforeFlight;
   std::string loadingName, error;
@@ -420,13 +432,45 @@ struct Viewer : ProjectionSession {
     settingsOpen = false;
     loadingName = utf8FromWide(path.filename().wstring());
     dda::RenderOptions options;
+    options.backend = cpu ? dda::Backend::Cpu : dda::Backend::Gpu;
     options.schematicPath = path;
     options.clientJarPath = jar;
     options.shaderDir = shaderDir;
+    options.rasterDisplays = !entityBvh;
+    options.entityHardwareRT = entityHardwareRT;
     try {
       startLoad(std::move(options));
     } catch (const std::exception& e) {
       error = std::string("加载失败    ") + e.what();
+    }
+  }
+
+  void switchBackend(bool useCpu) {
+    if (!scene || pending.valid() || cpu==useCpu) return;
+    try {
+      auto options=scene->source;
+      options.backend=useCpu ? dda::Backend::Cpu : dda::Backend::Gpu;
+      loadingName=scene->filename;
+      error.clear();
+      startLoad(std::move(options));
+    } catch (const std::exception& e) {
+      error=std::string("切换渲染后端失败    ")+e.what();
+    }
+  }
+
+  void switchEntityBvh(bool enabled, bool hardware = false) {
+    if (!scene || pending.valid() || (entityBvh == enabled && hardware == entityHardwareRT)) return;
+    // Entity geometry is partitioned at load time. Keep the current scene and
+    // setting until the replacement has been built successfully.
+    try {
+      auto options = scene->source;
+      options.rasterDisplays = !enabled;
+      options.entityHardwareRT = enabled && hardware;
+      loadingName = scene->filename;
+      error.clear();
+      startLoad(std::move(options));
+    } catch (const std::exception& e) {
+      error = std::string("切换实体渲染方式失败    ") + e.what();
     }
   }
 
@@ -495,18 +539,23 @@ struct Viewer : ProjectionSession {
     if (pending.valid() && pending.wait_for(0s) == std::future_status::ready) {
       try {
         finishLoad();
+        const bool loadedBvh = !scene->source.rasterDisplays;
+        const bool modeChanged = cpu != scene->onCpu() || entityBvh != loadedBvh || entityHardwareRT != scene->source.entityHardwareRT;
+        entityHardwareRT = scene->source.entityHardwareRT;
+        entityBvh = loadedBvh;
+        cpu = scene->onCpu();
+        if (cpu) quality.rayTracing=false;
         if (restoring) {
           notice = "GPU 已恢复，使用较小批次渲染，画质不变。";
           if (exportInterrupted) notice += " 导出已取消，原文件未替换。";
           noticeUntil = ImGui::GetTime()+6;
         }
         exportInterrupted = false;
-        quality.fluidLayers = {};
-        if (!restoring) {
+        if (!restoring && !modeChanged) {
           camera.pose = Camera{}.pose;
         }
         stats.bind(scene->stats, ImGui::GetTime());
-        frameRequested = !restoring;
+        frameRequested = !restoring && !modeChanged;
         dirty = true;
       } catch (const std::exception& e) {
         error = std::string(restoring ? "GPU 恢复失败，仍可打开其他投影。\n" : "加载失败    ") + e.what();
@@ -549,16 +598,9 @@ struct Viewer : ProjectionSession {
       camera.move(forward, right, up, ImGui::GetIO().DeltaTime);
     }
     input.dx = input.dy = 0;
-    const bool animated = !quality.rayTracing && quality.animateFluids && scene->hasAnimation;
     const bool unchanged = !fit && !moving && !resized && !dirty;
-    // Freeze on the exact displayed frame while selecting export settings.
-    auto layers = quality.rayTracing ? std::array<uint32_t,4>{} : quality.fluidLayers;
-    if (animated && !popup && input.focused)
-      layers = scene->animationAt(uint64_t(ImGui::GetTime()*20.0));
     if (unchanged && (refine ? ImGui::GetTime()-lastMotion < .13
-                             : (animated ? layers == quality.fluidLayers
-                                         : !quality.rayTracing && scene->passCount >= quality.samples))) return;
-    quality.fluidLayers = layers;
+                             : !quality.rayTracing && scene->passCount >= quality.samples)) return;
     const bool accumulate = unchanged && !refine;
     dirty = false;
     lastWidth = w;
@@ -570,6 +612,7 @@ struct Viewer : ProjectionSession {
       const auto start = std::chrono::steady_clock::now();
       auto* pixels = scene->draw(camera, w, h, moving, quality, accumulate);
       display.upload(pixels, scene->cfg.width, scene->cfg.height);
+      scene->previewUploaded=true;
       ++stats.renders;
       stats.renderMs = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now()-start).count();
@@ -616,6 +659,10 @@ struct Viewer : ProjectionSession {
           ImGui::SameLine();
           ImGui::TextDisabled("F3");
           ImGui::Checkbox("垂直同步", &vsync);
+          heading("Tuff Render");
+          bool useCpu=cpu;
+          if (ImGui::Checkbox("使用 CPU 渲染", &useCpu)) switchBackend(useCpu);
+          ImGui::SetItemTooltip("切换后重新加载投影，保留视角。预览和 PNG 导出使用同一后端。CPU 仅支持 DDA。");
           heading("投影内容");
           ImGui::PushItemWidth(166*s);
           backgroundControls();
@@ -623,6 +670,26 @@ struct Viewer : ProjectionSession {
           dirty |= ImGui::Checkbox("实体", &quality.entities);
           ImGui::SameLine();
           ImGui::TextDisabled("  %u",scene->entityCount);
+          if (!cpu) {
+            bool useBvh = entityBvh;
+            if (ImGui::Checkbox("实体光线步进（BVH）", &useBvh)) switchEntityBvh(useBvh);
+            ImGui::SetItemTooltip("开启后，普通实体和方块展示实体都使用 BVH。关闭时使用光栅化。\n切换会重新加载投影，保留当前视角。");
+            if (entityBvh) {
+              ImGui::Indent();
+              bool hardware = entityHardwareRT;
+              ImGui::BeginDisabled(!scene->stats.rayQueryAvailable && !hardware);
+              if (ImGui::Checkbox("实体 RT Core 加速", &hardware)) switchEntityBvh(true, hardware);
+              ImGui::EndDisabled();
+              ImGui::SetItemTooltip("通过 Vulkan Ray Query 加速实体求交，独立于方块光追。\n需要额外显存，密集透明层可能更慢。");
+              if (scene->entityRasterFallback)
+                ImGui::TextWrapped("实体模型 BVH 不可用，已回退到光栅化。");
+              else if (entityHardwareRT && quality.entities && (scene->stats.entityBvhInstances || scene->groupedDisplays) && !scene->stats.entityHardwareRT)
+                ImGui::TextWrapped("硬件加速不可用，已回退到软件 BVH。");
+              else if (!scene->stats.rayQueryAvailable)
+                ImGui::TextDisabled("当前设备不支持 Vulkan Ray Query");
+              ImGui::Unindent();
+            }
+          }
           dirty |= ImGui::Checkbox("告示牌和文字", &quality.signs);
           ImGui::SameLine();
           ImGui::TextDisabled("  %u",scene->signCount);
@@ -636,6 +703,7 @@ struct Viewer : ProjectionSession {
           ImGui::PopItemWidth();
           ImGui::Spacing();
           if (ImGui::Button("恢复默认设置",{-1,34*s})) {
+            switchEntityBvh(defaultEntityBvh);
             quality = {};
             exportOptions.pathSamples = 16;
             camera.speed = 12;
@@ -656,27 +724,55 @@ struct Viewer : ProjectionSession {
           }
           ImGui::SliderInt("移动分辨率", &quality.motionPercent,25,100,"%d%%",clamp);
           ImGui::SliderInt("静止分辨率", &quality.stillPercent,25,100,"%d%%",clamp);
-          const int levels[] = {1,4,16,32,64};
-          int level=0;
-          for (int i=0;i<5;++i) if (levels[i]==quality.samples) level=i;
-          if (ImGui::Combo("静止采样",&level,"1\0" "4\0" "16\0" "32\0" "64\0")) {
-            if (!quality.rayTracing && (quality.samples > levels[level] || quality.animateFluids)) dirty=true;
-            quality.samples=levels[level];
+          if (cpu) {
+            dirty |= ImGui::Combo("静止采样",&quality.cpuAA,"1\0" "4\0" "16\0");
+          } else {
+            const int levels[] = {1,4,16,32,64};
+            int level=0;
+            for (int i=0;i<5;++i) if (levels[i]==quality.samples) level=i;
+            if (ImGui::Combo("静止采样",&level,"1\0" "4\0" "16\0" "32\0" "64\0")) {
+              if (!quality.rayTracing && quality.samples > levels[level]) dirty=true;
+              quality.samples=levels[level];
+            }
+            ImGui::Checkbox("静止自适应批量采样", &quality.adaptiveDdaBatch);
           }
-          ImGui::Checkbox("静止自适应批量采样", &quality.adaptiveDdaBatch);
           ImGui::Checkbox("移动抗锯齿  2 × 2",&quality.motionAA);
-          ImGui::Checkbox("远景玻璃过滤",&quality.filterGlass);
-          if (scene->hasAnimation) ImGui::Checkbox("流体动画",&quality.animateFluids);
+          if (!cpu) ImGui::Checkbox("远景玻璃过滤",&quality.filterGlass);
+          ImGui::BeginDisabled(quality.rayTracing);
+          ImGui::Checkbox("体积渲染（距离吸收）", &quality.volumetricTranslucent);
+          ImGui::SetItemTooltip("水和染色玻璃越厚，透过的光越少。\n仅用于常规预览和常规 PNG 导出。");
+          if (quality.volumetricTranslucent) {
+            auto& percent = quality.mediumTransmissionPercent;
+            // Log the loss in basis points, offset by one so exact 100% remains reachable.
+            float loss = 1.f + (100.f - percent) * 100.f;
+            ImGui::BeginGroup();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("每格透过率");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::InputFloat("##mediumPercent", &percent, 0.f, 0.f, "%.4f%%"))
+              percent = std::isfinite(percent) ? std::clamp(percent,0.f,100.f) : old.mediumTransmissionPercent;
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::SliderFloat("##mediumLoss", &loss, 10001.f, 1.f, "",
+                                   ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_NoRoundToFormat |
+                                   ImGuiSliderFlags_NoInput))
+              percent = 100.f - (loss - 1.f) / 100.f;
+            ImGui::EndGroup();
+            ImGui::SetItemTooltip("每穿过一格水或染色玻璃后保留的光量。越靠近 100%%，调节越精细。\n可直接输入百分比。100%% 保留表面着色，关闭内部吸收。冰和玻璃板不受此项影响。");
+          }
+          ImGui::EndDisabled();
           heading("光照");
           ImGui::Checkbox("太阳阴影",&quality.shadows);
           ImGui::SliderFloat("日照时间",&quality.timeOfDay,0,1,"%.2f",clamp);
           if (!quality.rayTracing && (old.motionPercent!=quality.motionPercent || old.stillPercent!=quality.stillPercent ||
-              old.motionAA!=quality.motionAA || old.filterGlass!=quality.filterGlass || old.animateFluids!=quality.animateFluids ||
+              old.motionAA!=quality.motionAA || old.filterGlass!=quality.filterGlass ||
+              old.volumetricTranslucent!=quality.volumetricTranslucent ||
+              old.mediumTransmissionPercent!=quality.mediumTransmissionPercent ||
               old.shadows!=quality.shadows || old.timeOfDay!=quality.timeOfDay)) dirty=true;
           ImGui::PopItemWidth();
           ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("光线追踪")) {
+        if (!cpu && ImGui::BeginTabItem("光线追踪")) {
           ImGui::PushItemWidth(144*s);
           ImGui::Spacing();
           dirty |= ImGui::Checkbox("启用光线追踪（实验性）", &quality.rayTracing);
@@ -697,7 +793,7 @@ struct Viewer : ProjectionSession {
           changed |= ImGui::Checkbox("面光源 PDF / MIS", &quality.areaMis);
           dirty |= quality.rayTracing && changed;
           ImGui::Checkbox("静止自适应批量采样", &quality.adaptivePathBatch);
-          ImGui::TextDisabled("静止持续采样 · 流体动画暂停");
+          ImGui::TextDisabled("静止持续采样");
           if constexpr (Quality::hasOidn) {
             heading("降噪");
             // Only changes the displayed image. Still PT redraws every frame.
@@ -736,20 +832,19 @@ struct Viewer : ProjectionSession {
       std::snprintf(buf,sizeof(buf),fmt,values...);
       d->AddText({x+12*s,y+(10+23*row++)*s},color,buf);
     };
-    const char* engine=scene->cfg.hardwareRT ? "BVH" : scene->cfg.rayTracing ? "PT" : "DDA";
+    const char* engine=cpu ? "CPU" : scene->cfg.hardwareRT ? "BVH" : scene->cfg.rayTracing ? "PT" : "DDA";
     print(mint,"界面 %.0f FPS     %s %.0f FPS",stats.uiFps,engine,stats.renderFps);
-    if (stats.hasBudget) print(light,"显存 %.0f / %.0f MiB  (预算)",stats.localUsage,stats.localBudget);
+    if (cpu) print(light,"CPU %u 线程",scene->cpuThreads);
+    else if (stats.hasBudget) print(light,"显存 %.0f / %.0f MiB  (预算)",stats.localUsage,stats.localBudget);
     else print(light,"Vulkan 分配 %.1f MiB",scene->stats.vramUsedMB);
     print(light,"内存 %.0f MiB    网格 %.1f MiB",stats.ram,a.gridMB);
-    print(light,"GPU %.2f ms    重绘 %.2f ms",scene->gpuMs,stats.renderMs);
+    print(light,"%s %.2f ms    重绘 %.2f ms",cpu ? "CPU" : "GPU",scene->gpuMs,stats.renderMs);
     if (refine) print(mint,"%u × %u    移动  %u spp",scene->cfg.width,scene->cfg.height,
                       scene->cfg.ssaa * scene->cfg.ssaa);
     else if (quality.rayTracing)
       print(mint,"%u × %u    光追 %d spp  +%u  %d 次反弹",scene->cfg.width,scene->cfg.height,
             scene->passCount,scene->cfg.ssaa*scene->cfg.ssaa,quality.maxBounces);
-    else if (scene->hasAnimation && quality.animateFluids)
-      print(mint,"%u × %u    流体动画  %u spp",scene->cfg.width,scene->cfg.height,
-            scene->cfg.ssaa * scene->cfg.ssaa);
+    else if (cpu) print(mint,"%u × %u    CPU  %u spp",scene->cfg.width,scene->cfg.height,scene->cfg.ssaa*scene->cfg.ssaa);
     else print(mint,"%u × %u    %s  %d/%d",scene->cfg.width,scene->cfg.height,
                scene->passCount < quality.samples ? "细化" : "缓存",scene->passCount,quality.samples);
     if (scene->cfg.hardwareRT) {
@@ -758,13 +853,17 @@ struct Viewer : ProjectionSession {
     }
     if (Quality::hasOidn && scene->stats.oidnMs>0)
       print(light,"OIDN %s    %.2f ms",scene->stats.oidnBackend.c_str(),scene->stats.oidnMs);
-    if (scene->stats.reusedEntities)
+    if (cpu) print(mint,"实体    软件 BVH");
+    else if (scene->stats.reusedEntities)
       print(mint,"实体复用    调度 %u 次    最长 %.1f ms",scene->stats.computeSubmits,scene->stats.peakSubmitMs);
     else
       print(light,"实体 %u 批    调度 %u 次    最长 %.1f ms",scene->stats.entitySubmits,
             scene->stats.computeSubmits,scene->stats.peakSubmitMs);
     print(light,"方块 %llu    区域 %u",a.nonAirBlocks,a.regionCount);
-    print(light,"实体 %u%s    告示牌 %u%s",scene->entityCount,quality.entities ? "" : " (关)",
+    const char* mode=!quality.entities ? " (关)" : cpu ? " (CPU)" : !entityBvh ? " (光栅)" :
+                     scene->entityRasterFallback ? " (回退)" : scene->stats.displayRayGroups ? " (BVH RT 分组)" :
+                     scene->stats.entityHardwareRT ? " (BVH RT)" : " (BVH)";
+    print(light,"实体 %u%s    告示牌 %u%s",scene->entityCount,mode,
           scene->signCount,quality.signs ? "" : " (关)");
     print(light,"砖块 %u    上传 %.0f ms",a.brickCount,scene->stats.uploadMs);
     print(light,"读取 %.0f ms    打包 %.0f ms",a.loadMs,a.packMs);
@@ -932,8 +1031,7 @@ struct Viewer : ProjectionSession {
     if (percent < P::Graphics) return "准备光照数据";
     if (percent < P::Pipeline) return "上传实体模型";
     if (percent < P::SinglePipeline) return "创建多采样管线";
-    if (percent < P::Thumbnail) return "创建单采样管线";
-    if (percent < P::Ready) return "准备缩略图";
+    if (percent < P::Ready) return "创建单采样管线";
     return "加载完成";
   }
 
@@ -1020,7 +1118,7 @@ struct Viewer : ProjectionSession {
     float right = w-16*s-width(status);
     if (right > 192*s) draw(right,status,muted);
     else right=w;
-    const char* mode = quality.rayTracing ? "光线追踪" : "常规渲染";
+    const char* mode = cpu ? "CPU DDA" : quality.rayTracing ? "光线追踪" : "常规渲染";
     if (right > 490*s) {
       right -= width(mode)+24*s;
       draw(right,mode,mint);
@@ -1230,12 +1328,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) try {
   // The registered file association uses --open. Starting the application
   // itself (or passing a plain CLI path) keeps the regular interface.
   Input input;
+  bool cpu = false, volumetric = false, entityBvh = Viewer::defaultEntityBvh, entityHardwareRT = false;
   fs::path path, jar;
   int argc = 0;
   auto argv = CommandLineToArgvW(GetCommandLineW(),&argc);
   for (int i=1; i<argc; ++i) {
     if (wcscmp(argv[i],L"--jar")==0 && i+1<argc) jar=argv[++i];
+    else if (wcscmp(argv[i],L"--cpu")==0) cpu = true;
     else if (wcscmp(argv[i],L"--open")==0) input.minimal = true;
+    else if (wcscmp(argv[i],L"--raster-displays")==0) entityBvh = entityHardwareRT = false;
+    else if (wcscmp(argv[i],L"--rt-entities")==0) entityBvh = entityHardwareRT = true;
+    else if (wcscmp(argv[i],L"--bvh-displays")==0 || wcscmp(argv[i],L"--bvh-entities")==0) { entityBvh = true; entityHardwareRT = false; }
+    else if (wcscmp(argv[i],L"--volumetric")==0) volumetric = true;
     else path=argv[i];
   }
   LocalFree(argv);
@@ -1276,6 +1380,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) try {
   wchar_t exe[32768]{};
   GetModuleFileNameW(nullptr,exe,ARRAYSIZE(exe));
   Viewer app(input,display,fs::path(exe).parent_path());
+  app.cpu = cpu;
+  app.entityBvh = entityBvh;
+  app.entityHardwareRT = entityHardwareRT;
+  app.quality.volumetricTranslucent = volumetric;
   if (!jar.empty()) app.jar = jar;
   app.open(path);
   // Build the font atlas and submit the first frame before revealing the window.
@@ -1294,9 +1402,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) try {
       continue;
     }
     app.ui();
-    if (display.present(shown && app.vsync) && !shown) {
-      ShowWindow(window,show);
-      shown = true;
+    if (display.present(shown && app.vsync)) {
+      if (!shown) {
+        ShowWindow(window,show);
+        shown = true;
+      }
+      app.afterPresent();
     }
     if (!input.focused && !app.pending.valid())
       MsgWaitForMultipleObjectsEx(0,nullptr,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);

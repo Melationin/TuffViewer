@@ -1402,62 +1402,26 @@ void main() {
         if (count==16u) offset=(vec2(lane&3u,lane>>2u)+.5)*.25;
 #endif
 #ifdef DDA_ENTITIES
-        // Vulkan standard sample positions. Keep the original DDA sampling
-        // pattern on empty pixels, including temporal jitter.
-        int n=int(ubo.maxMeshletsPerBin.y);
+        // Match one raster sample to each requested DDA ray. At pixel centre
+        // all standard MSAA samples tie, so the first sample wins.
+        int k=0;
+        if (any(notEqual(offset,vec2(.5)))) {
+            int n=int(ubo.maxMeshletsPerBin.y);
+            float best=2.;
+            for (int j=0;j<n;++j) {
+                vec2 delta=offset-(n==4 ? ms4[j] : vec2(j==0?.75:.25));
+                float d=dot(delta,delta);
+                if (d<best) { best=d; k=j; }
+            }
+        }
         ivec2 coord=ivec2(lid);
-        vec4 depths=vec4(0);
-        depths.x=texelFetch(entityDepths,coord,0).r;
-        depths.y=texelFetch(entityDepths,coord,1).r;
-        if (n==4) {
-            depths.z=texelFetch(entityDepths,coord,2).r;
-            depths.w=texelFetch(entityDepths,coord,3).r;
-        }
-        bool covered=any(greaterThan(depths,vec4(0)));
-        // A centre-ray preview still needs sample coverage along silhouettes.
-        // Progressive refinement and export already distribute rays per pixel.
-        bool expand=covered && count==1u && ubo.sliceBounds.w==0.;
-        int rays=expand ? n : 1;
-        bool visible=false;
-        for (int i=0;i<rays;++i) {
-            vec2 sub=offset;
-            float depth=0.;
-            entityColor=vec4(0);
-            if (covered) {
-                int k=i;
-                if (expand) {
-                    sub=n==4 ? ms4[k] : vec2(k==0?.75:.25);
-                } else {
-                    // For jittered or 16-spp rays pick the closest available
-                    // raster sample. The regular 4-spp pattern matches exactly.
-                    float best=2.;
-                    for(int j=0;j<n;++j) {
-                        vec2 delta=sub-(n==4 ? ms4[j] : vec2(j==0?.75:.25));
-                        float d=dot(delta,delta);
-                        if (d<best) { best=d; k=j; }
-                    }
-                }
-                depth=depths[k];
-                if (depth>0.) entityColor=texelFetch(entityColors,coord,k);
-            }
-            rgbSum+=traceSample((pixel+sub)*invRes,scale,depth);
-            visible=visible || entityColor.a>0.;
-            if (expand && i==n-1 && !visible) {
-                // A fully hidden model must not change wall sampling. Replace
-                // the expanded pixel with the ordinary centre ray.
-                covered=false;
-                rgbSum=vec3(0);
-                uncovered=0.;
-                ++rays;
-            }
-        }
-        if (expand && visible) {
-            rgbSum/=float(n);
-            uncovered/=float(n);
-        }
+        float depth=texelFetch(entityDepths,coord,k).r;
+        entityColor=vec4(0);
+        if (depth>0.) entityColor=texelFetch(entityColors,coord,k);
 #else
-        rgbSum=traceSample((pixel+offset)*invRes,scale,0.);
+        const float depth=0.;
 #endif
+        rgbSum=traceSample((pixel+offset)*invRes,scale,depth);
         // Seed the transparent postpass with the first subpixel's depth.
         if ((pc.flags & 65536u)!=0u && lane==0u)
             outDepthTrans[lid.y*pc.width+lid.x]=vec4(guideDepth,0,0,0);

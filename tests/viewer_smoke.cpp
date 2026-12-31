@@ -574,6 +574,7 @@ int wmain(int argc, wchar_t** argv) try {
   if (argc > 4 && std::wstring_view(argv[3]) == L"--switch-scenes") {
     ProjectionSession session;
     Quality quality;
+    quality.motionPercent=100;
     auto draw = [&]() {
       Camera camera;
       camera.fit(session.scene->bounds,16.0/9);
@@ -595,6 +596,33 @@ int wmain(int argc, wchar_t** argv) try {
     session.finishLoad();
     check(first==draw(),"Returning to the original scene changed pixels");
     std::puts("PASS concurrent projection switch and pixel identity");
+    return 0;
+  }
+  if (argc > 3 && std::wstring_view(argv[3]) == L"--lazy-device") {
+    Projection plain(opts);
+    check(!plain.gpu.rayQueryEnabled(),"Ordinary scene enabled RT extensions");
+    check(plain.stats.rayQueryAvailable,"Test requires a ray-query capable GPU");
+    Camera camera;
+    camera.fit(plain.bounds,16.0/9);
+    Quality q;
+    q.denoise=false;
+    q.motionPercent=q.pathMotionPercent=100;
+    auto draw=[&] {
+      auto* pixels=plain.draw(camera,320,180,true,q);
+      return std::vector<uint8_t>(pixels,pixels+size_t(plain.cfg.width)*plain.cfg.height*4);
+    };
+    const auto first=draw();
+    q.rayTracing=true;
+    draw();
+    check(!plain.gpu.rayQueryEnabled(),"Software tracing enabled RT extensions");
+    q.hardwareRT=true;
+    draw();
+    check(plain.gpu.rayQueryEnabled() && plain.gpu.rayTracingReady(true),"Missing lazy hardware path");
+    q.hardwareRT=q.rayTracing=false;
+    check(first==draw(),"Device switch changed ordinary DDA image");
+    Projection next(opts);
+    check(!next.gpu.rayQueryEnabled(),"RT leaked into a new ordinary scene");
+    std::puts("PASS lazy RT device, software path, hardware path, preview restoration");
     return 0;
   }
   if (argc > 3 && std::wstring_view(argv[3]) == L"--recover") {
@@ -1226,6 +1254,10 @@ int wmain(int argc, wchar_t** argv) try {
   if(argc>3 && std::wstring_view(argv[3])==L"--preview-ab") {
     quality.rayTracing=argc>4 && std::wstring_view(argv[4])!=L"normal";
     quality.hardwareRT=argc>4 && std::wstring_view(argv[4])==L"rt";
+    if (quality.hardwareRT) {
+      std::string reason;
+      if (!scene.prepareRayTracing(reason,true)) renderFailure(reason);
+    }
     quality.denoise=argc<6;
     if (!quality.rayTracing) quality.background=Quality::Transparent;
     constexpr unsigned w=768,h=432;
@@ -1261,6 +1293,10 @@ int wmain(int argc, wchar_t** argv) try {
     quality.rayTracing=true;
     quality.denoise=false;
     quality.hardwareRT=argc>4 && std::wstring_view(argv[4])==L"rt";
+    if (quality.hardwareRT) {
+      std::string reason;
+      if (!scene.prepareRayTracing(reason,true)) renderFailure(reason);
+    }
     cam.pose.yaw=-.63f*Camera::pi;
     cam.pose.pitch=-.17f*Camera::pi;
     cam.fit(scene.bounds,16./9);
@@ -1292,6 +1328,10 @@ int wmain(int argc, wchar_t** argv) try {
     quality.background=Quality::Transparent;
     quality.denoise=false;
     quality.hardwareRT=argc>4 && std::wstring_view(argv[4])==L"rt";
+    if (quality.hardwareRT) {
+      std::string reason;
+      if (!scene.prepareRayTracing(reason,true)) renderFailure(reason);
+    }
     constexpr unsigned w=768,h=432;
     for (unsigned step : {1u,4u}) {
       std::vector<uint8_t> reference;

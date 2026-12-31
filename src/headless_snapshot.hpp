@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -111,7 +112,11 @@ class GpuRaymarch {
  public:
   GpuRaymarch();
   ~GpuRaymarch();
+  // Only a cold device needs a worker. The future owns no scene data.
+  static std::future<std::string> startDevice(bool profiling, bool requestRT);
   void release();
+  bool rayQueryEnabled() const;
+  void swap(GpuRaymarch& other) noexcept { impl_.swap(other.impl_); }
   bool lightGridReady() const;
   bool rayTracingReady(bool hardware=false) const;
   // May be called by a worker while this renderer is otherwise idle.

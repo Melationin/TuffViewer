@@ -147,17 +147,17 @@ struct ProjectionSession {
     } catch (...) { return false; }
   }
 
-  void startLoad(dda::RenderOptions options, bool restore = false) {
+  void startLoad(dda::RenderOptions options, bool restore = false, bool hardwarePaths = false) {
     using tuff::vkc::LoadProgress;
     loadPercent.store(0, std::memory_order_relaxed);
-    auto next = std::async(std::launch::async, [options=std::move(options),restore,
+    auto next = std::async(std::launch::async, [options=std::move(options),restore,hardwarePaths,
                                                progress=LoadProgress{&loadPercent}]() mutable {
       std::unique_ptr<thumb::OpenKey> key;
       try {
         key=std::make_unique<thumb::OpenKey>(options.schematicPath,options.clientJarPath);
         progress.input=key.get();
       } catch (...) { /* Thumbnail capture is optional. */ }
-      auto result = std::make_unique<Projection>(options,restore,false,progress);
+      auto result = std::make_unique<Projection>(options,restore,false,progress,true,hardwarePaths);
       result->thumbnail=std::move(key);
       progress.set(LoadProgress::Ready);
       return result;

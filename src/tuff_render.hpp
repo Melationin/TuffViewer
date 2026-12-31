@@ -99,7 +99,8 @@ struct Renderer {
   uint32_t entityCount = 0, signCount = 0;
 
   explicit Renderer(const dda::RenderOptions&, bool recovering = false, bool profile = false,
-                    vkc::LoadProgress progress = {}, bool allowPaths = true);
+                    vkc::LoadProgress progress = {}, bool allowPaths = true, bool hardwarePaths = false);
+  bool prepareRayTracing(std::string& error, bool hardware);
   bool onCpu() const { return source.backend == dda::Backend::Cpu; }
   bool drawFrame(const vkc::HeadlessSnapshotConfig&, const vkc::SnapshotView&,
                  vkc::HeadlessSnapshotStats&, std::string&, const uint8_t** pixels,
@@ -110,6 +111,7 @@ struct Renderer {
   unsigned cpuThreads = 0;
 
  private:
+  std::filesystem::file_time_type inputTime{};
   std::unique_ptr<dda::Scene> cpu;
   std::unique_ptr<vkc::CpuSceneCache> cache;
   std::vector<uint8_t> rgba;

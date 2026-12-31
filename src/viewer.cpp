@@ -439,7 +439,7 @@ struct Viewer : ProjectionSession {
     options.rasterDisplays = !entityBvh;
     options.entityHardwareRT = entityHardwareRT;
     try {
-      startLoad(std::move(options));
+      startLoad(std::move(options),false,quality.rayTracing && quality.hardwareRT);
     } catch (const std::exception& e) {
       error = std::string("加载失败    ") + e.what();
     }
@@ -452,7 +452,7 @@ struct Viewer : ProjectionSession {
       options.backend=useCpu ? dda::Backend::Cpu : dda::Backend::Gpu;
       loadingName=scene->filename;
       error.clear();
-      startLoad(std::move(options));
+      startLoad(std::move(options),false,quality.rayTracing && quality.hardwareRT);
     } catch (const std::exception& e) {
       error=std::string("切换渲染后端失败    ")+e.what();
     }
@@ -468,7 +468,7 @@ struct Viewer : ProjectionSession {
       options.entityHardwareRT = enabled && hardware;
       loadingName = scene->filename;
       error.clear();
-      startLoad(std::move(options));
+      startLoad(std::move(options),false,quality.rayTracing && quality.hardwareRT);
     } catch (const std::exception& e) {
       error = std::string("切换实体渲染方式失败    ") + e.what();
     }
@@ -569,7 +569,7 @@ struct Viewer : ProjectionSession {
       try {
         preparingRT = std::async(std::launch::async, [current=scene.get(), hardware=quality.hardwareRT] {
           std::string reason;
-          if (!current->gpu.prepareRayTracing(reason,hardware)) renderFailure(reason);
+          if (!current->prepareRayTracing(reason,hardware)) renderFailure(reason);
         });
         return;
       } catch (const std::exception& e) {

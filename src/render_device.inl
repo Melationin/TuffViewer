@@ -12,6 +12,7 @@ struct DeviceHandles {
   uint64_t timestampMask = ~uint64_t(0);
   bool profileStages = false, shaderClock = false, executableStats = false;
   bool supportsPaths = false, supportsRayQuery = false;
+  bool rayQueryCapable = false; // Physical support, independent of the logical device.
   bool sampleShading = false, hasMultiDrawIndirect = false;
 };
 
@@ -94,23 +95,30 @@ struct RenderDevice final : DeviceHandles {
     pipelines.flush(device);
   }
 
-  static std::shared_ptr<RenderDevice> acquire(bool profiling, std::string& error) {
+  static std::shared_ptr<RenderDevice> acquire(bool profiling, bool requestRT, std::string& error,
+                                                bool existingOnly = false) {
     static std::mutex mutex;
-    static std::shared_ptr<RenderDevice> devices[2];
-    std::lock_guard lock(mutex);
-    auto& current = devices[profiling];
+    static std::shared_ptr<RenderDevice> devices[2][2];
+    std::unique_lock lock(mutex,std::defer_lock);
+    if (existingOnly) {
+      if (!lock.try_lock()) return {};
+    } else lock.lock();
+    auto& current = devices[profiling][requestRT];
     if (!current || current->retired) {
+      if (existingOnly) return {};
       current.reset();
       auto next = std::make_shared<RenderDevice>();
       next->profileStages = profiling;
-      if (!next->initialize(error)) return {};
+      if (!next->initialize(requestRT,error)) return {};
       if (next->trace) std::fprintf(stderr,"[RenderDevice] created %s\n",next->outGpuName.c_str());
+      if (next->trace) std::fprintf(stderr,"[RenderDevice] Ray Query capable=%d enabled=%d\n",
+                                   next->rayQueryCapable,next->supportsRayQuery);
       current = std::move(next);
     }
     return current;
   }
 
-  bool initialize(std::string& error) {
+  bool initialize(bool requestRT, std::string& error) {
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     appInfo.pApplicationName = "TuffMC Headless Snapshot";
     appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
@@ -340,7 +348,8 @@ struct RenderDevice final : DeviceHandles {
       VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
       f.pNext=&bda; bda.pNext=&accel; accel.pNext=&query;
       vkGetPhysicalDeviceFeatures2(physicalDevice,&f);
-      if (bda.bufferDeviceAddress && accel.accelerationStructure && query.rayQuery) {
+      rayQueryCapable = bda.bufferDeviceAddress && accel.accelerationStructure && query.rayQuery;
+      if (requestRT && rayQueryCapable) {
         bda={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
         accel={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
         bda.bufferDeviceAddress=accel.accelerationStructure=VK_TRUE;
@@ -353,7 +362,7 @@ struct RenderDevice final : DeviceHandles {
     }
     res = vkCreateDevice(physicalDevice, &dci, nullptr, &device);
     if (res!=VK_SUCCESS && supportsRayQuery) {
-      supportsRayQuery=false;
+      rayQueryCapable = supportsRayQuery = false;
       enable13.pNext=query.pNext;
       dci.enabledExtensionCount-=3;
       res=vkCreateDevice(physicalDevice,&dci,nullptr,&device);

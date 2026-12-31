@@ -647,8 +647,8 @@ struct HeadlessCtx : DeviceHandles {
     return true;
   }
 
-  bool initComputeDevice(std::string& outGpuName, std::string& error) {
-    runtime = RenderDevice::acquire(profileStages,error);
+  bool initComputeDevice(std::string& outGpuName, std::string& error, bool requestRT) {
+    runtime = RenderDevice::acquire(profileStages,requestRT,error);
     if (!runtime) return false;
     static_cast<DeviceHandles&>(*this) = *runtime;
     outGpuName = runtime->outGpuName;
@@ -1947,9 +1947,28 @@ struct GpuRaymarch::Impl : HeadlessCtx {
 
 GpuRaymarch::GpuRaymarch() = default;
 GpuRaymarch::~GpuRaymarch() = default;
+std::future<std::string> GpuRaymarch::startDevice(bool profiling, bool requestRT) {
+  std::string ignored;
+  if (RenderDevice::acquire(profiling,requestRT,ignored,true)) return {};
+  try {
+    return std::async(std::launch::async,[profiling,requestRT] {
+      std::string error;
+      RenderDevice::acquire(profiling,requestRT,error);
+      return error;
+    });
+  } catch (const std::system_error&) {
+    // If no worker can be started, upload will acquire the device synchronously.
+    return {};
+  }
+}
+
 void GpuRaymarch::release() {
   if (impl_ && impl_->runtime) impl_->runtime->retired = true;
   impl_.reset();
+}
+
+bool GpuRaymarch::rayQueryEnabled() const {
+  return impl_ && impl_->supportsRayQuery;
 }
 
 bool GpuRaymarch::lightGridReady() const {
@@ -2013,7 +2032,7 @@ bool GpuRaymarch::upload(
   }
   const bool graphics = details && !details->empty();
   progress.set(LoadProgress::Device);
-  if (!ctx.initComputeDevice(outStats.gpuName, outError)) {
+  if (!ctx.initComputeDevice(outStats.gpuName, outError, cfg.hardwareRT || (details && details->entityHardwareRT))) {
     return false;
   }
   VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
@@ -2147,7 +2166,7 @@ bool GpuRaymarch::upload(
   if (timings) timings->pipelinesMs=timer.lap();
   const auto uploadEnd = std::chrono::steady_clock::now();
   outStats.uploadMs = std::chrono::duration<double, std::milli>(uploadEnd - uploadStart).count();
-  outStats.rayQueryAvailable=ctx.supportsRayQuery && cfg.allowPathTracing;
+  outStats.rayQueryAvailable=ctx.rayQueryCapable && cfg.allowPathTracing;
   outStats.displayRayGroups=ctx.usesDisplayQuery(ctx.singlePipeline) ? ctx.displayGroups : 0;
   outStats.entityHardwareRT=ctx.entityHardwareRT || outStats.displayRayGroups;
   outStats.entityBvhInstances=ctx.entityBvhInstances;

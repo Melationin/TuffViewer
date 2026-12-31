@@ -7,9 +7,14 @@
 namespace tuff::render {
 
 Renderer::Renderer(const dda::RenderOptions& options, bool recovering, bool profile,
-                    vkc::LoadProgress progress, bool allowPaths) : source(options) {
+                    vkc::LoadProgress progress, bool allowPaths, bool hardwarePaths) : source(options) {
   cfg.allowPathTracing = allowPaths && !onCpu();
   cfg.profileStages = profile;
+  cfg.hardwareRT = cfg.allowPathTracing && hardwarePaths;
+  if (cfg.allowPathTracing) {
+    std::error_code ec;
+    inputTime = std::filesystem::last_write_time(source.schematicPath,ec);
+  }
   cfg.smallerSubmissions = recovering;
   filename = tuff::vkc::utf8FromWide(options.schematicPath.filename().wstring());
   dda::Scene scene;
@@ -20,6 +25,9 @@ Renderer::Renderer(const dda::RenderOptions& options, bool recovering, bool prof
     load.rasterDisplays = true;
     load.entityHardwareRT = false;
   }
+  const bool requestRT = cfg.hardwareRT || (!load.rasterDisplays && load.entityHardwareRT);
+  std::future<std::string> device;
+  if (!onCpu()) device = vkc::GpuRaymarch::startDevice(profile,requestRT);
   std::string error;
   if (!dda::loadScene(load, scene, info, error, true, nullptr, 0, progress)) renderFailure(error);
   entityCount = scene.details.parsedEntityCount;
@@ -54,17 +62,61 @@ Renderer::Renderer(const dda::RenderOptions& options, bool recovering, bool prof
     stats.gpuName = "Tuff Render CPU";
     return;
   }
-  if (!gpu.upload(scene.assets, scene.world, lightmap, cfg, stats, error, &scene.details, progress,
+  progress.set(vkc::LoadProgress::Device);
+  StageClock wait;
+  if (device.valid()) {
+    error=device.get();
+    if (!error.empty()) renderFailure(error);
+  }
+  const double remaining=wait.lap();
+  auto uploadCfg=cfg;
+  uploadCfg.hardwareRT=requestRT;
+  if (!gpu.upload(scene.assets, scene.world, lightmap, uploadCfg, stats, error, &scene.details, progress,
                   options.timings ? &info.stages : nullptr))
     renderFailure(error);
+  // Wall stages are disjoint. Only count device work outside scene loading.
+  if (options.timings) info.stages.deviceMs += remaining;
   entityRasterFallback = wantsTree && !stats.entityBvhInstances;
+}
+
+bool Renderer::prepareRayTracing(std::string& error, bool hardware) {
+  if (!hardware || gpu.rayQueryEnabled()) return gpu.prepareRayTracing(error,hardware);
+  if (onCpu() || !cfg.allowPathTracing || !stats.rayQueryAvailable) {
+    error="Vulkan ray queries unavailable";
+    return false;
+  }
+  // Vulkan device features are immutable. Rebuild on demand rather than
+  // retaining a second copy of all scene resources for every ordinary preview.
+  auto unchanged = [&] {
+    std::error_code ec;
+    return std::filesystem::last_write_time(source.schematicPath,ec)==inputTime && !ec;
+  };
+  if (!unchanged()) {
+    error="Projection changed or unavailable. Reopen it before enabling hardware tracing.";
+    return false;
+  }
+  Renderer upgraded(source,cfg.smallerSubmissions,cfg.profileStages,{},true,true);
+  if (!upgraded.gpu.rayQueryEnabled()) {
+    error="Hardware ray tracing device unavailable";
+    return false;
+  }
+  if (!upgraded.gpu.prepareRayTracing(error,true)) return false;
+  if (!unchanged()) {
+    error="Projection changed during hardware tracing setup";
+    return false;
+  }
+  gpu.swap(upgraded.gpu);
+  return true;
 }
 
 bool Renderer::drawFrame(const vkc::HeadlessSnapshotConfig& frame, const vkc::SnapshotView& view,
                          vkc::HeadlessSnapshotStats& metrics, std::string& error, const uint8_t** pixels,
                          std::vector<uint8_t>* capture) {
   if (!pixels) { error = "Missing frame output"; return false; }
-  if (frame.rayTracing && !onCpu()) return gpu.draw(frame,view,metrics,error,pixels);
+  if (frame.rayTracing && !onCpu()) {
+    if (frame.hardwareRT && !gpu.rayQueryEnabled() && !prepareRayTracing(error,true)) return false;
+    return gpu.draw(frame,view,metrics,error,pixels);
+  }
   auto layer=frame;
   layer.overrideSky=true;
   layer.backgroundRgba=0;

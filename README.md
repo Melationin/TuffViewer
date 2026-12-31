@@ -3,7 +3,7 @@
 Windows x64 查看器和离线出图工具共用 **Tuff Render** 渲染后端，支持 `.litematic`、`.schem` 和 `.nbt`。
 
 - **Tuff Viewer** 用于交互预览。按 Ctrl + E 可按当前视角导出 PNG，支持实体、告示牌和路径追踪。
-- **[命令行出图](docs/Renderer.md)** 支持方块、实体和告示牌。可在程序目录运行 `.\tuff_dda_render.exe "建筑.litematic" -o "out.png"`，追加 `--backend cpu` 可用 CPU 出图。
+- **[命令行出图](docs/Renderer.md)** 支持方块、实体和告示牌。可在程序目录运行 `.\tuff_dda_render.exe "建筑.litematic" -o "out.png"`，追加 `--backend cpu` 可用 CPU 出图。批量处理不同投影可用 [`--serve` 后台连续出图](docs/Renderer.md#后台连续出图)。
 
 **[下载最新版](https://github.com/Melationin/TuffViewer/releases/latest)** · GPU 渲染需要 Vulkan 1.3。CPU 可通过查看器 F2 → 通用或命令行 `--cpu` 启用。
 

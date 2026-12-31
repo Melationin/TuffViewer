@@ -19,6 +19,7 @@
 
 #include "tuff_render/api.hpp"
 #include "orbit_bench.hpp"
+#include "render_serve.hpp"
 
 namespace {
 
@@ -36,6 +37,8 @@ void printUsage() {
             << "Usage:\n"
             << "  tuff_dda_render <file.litematic|.schem|.nbt> -o <out.png> [options]\n"
             << "  tuff_dda_render <file.litematic|.schem|.nbt> --4corners <prefix> [options]\n\n"
+            << "  tuff_dda_render --serve [options]   UTF-8 JSON Lines on stdin/stdout\n"
+            << "    Request: {\"id\":\"1\",\"input\":\"a.litematic\",\"output\":\"a.png\"}  (EOF to quit)\n"
             << "  --bench-orbit <new.json>      GPU orbit benchmark, fixed 1920x1080, 1 spp, 201 frames\n"
             << "  --bench-next <file> <json>    Switch projections in the same process (repeatable)\n"
             << "Options:\n"
@@ -99,7 +102,7 @@ bool parseSlice(const std::string& s, int32_t& outMin, int32_t& outMax) {
 }
 
 bool parseArgs(tuff::render::RenderOptions& opts, std::filesystem::path& orbit,
-               viewer::OrbitQueue& switches, bool& showHelp, std::string& err) {
+               viewer::OrbitQueue& switches, bool& showHelp, bool& serve, std::string& err) {
   int wargc = 0;
   LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
   if (!wargv) {
@@ -124,6 +127,8 @@ bool parseArgs(tuff::render::RenderOptions& opts, std::filesystem::path& orbit,
       showHelp = true;
       freeArgs();
       return true;
+    } else if (arg == "--serve") {
+      serve = true;
     } else if (arg == "--bench-orbit") {
       std::wstring v;
       if (!nextWide(v) || v.empty()) { freeArgs(); return false; }
@@ -293,6 +298,13 @@ bool parseArgs(tuff::render::RenderOptions& opts, std::filesystem::path& orbit,
   }
   freeArgs();
 
+  if (serve) {
+    if (!opts.schematicPath.empty() || !opts.outputPath.empty() || !opts.fourCornersPrefix.empty() || !orbit.empty()) {
+      err = "--serve takes input and output from JSON requests and cannot run benchmarks";
+      return false;
+    }
+    return true;
+  }
   if (opts.schematicPath.empty()) {
     showHelp = true;
     return true;
@@ -312,9 +324,9 @@ int main() {
   opts.rasterDisplays = false;
   std::filesystem::path orbit;
   viewer::OrbitQueue switches;
-  bool showHelp = false;
+  bool showHelp = false, serve = false;
   std::string err;
-  if (!parseArgs(opts, orbit, switches, showHelp, err)) {
+  if (!parseArgs(opts, orbit, switches, showHelp, serve, err)) {
     std::cerr << "[dda_render] Error: " << err << "\n";
     printUsage();
     return 1;
@@ -324,6 +336,7 @@ int main() {
     return 0;
   }
 
+  if (serve) return tuff::cli::serve(opts);
   if (!orbit.empty()) {
     try {
       std::unique_ptr<tuff::render::Renderer> current;

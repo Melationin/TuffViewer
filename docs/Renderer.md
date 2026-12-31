@@ -42,6 +42,48 @@ GPU 路径追踪示例（64 spp）
 
 路径追踪支持 1 至 4096 spp，替代 DDA 超采样。`with-oidn` 版默认在最后一遍降噪，追加 `--no-denoise` 可关闭。CPU 和路径追踪参数同时指定时会报错。
 
+## 后台连续出图
+
+用 `--serve` 启动一个常驻子进程。它按输入顺序逐张导出 PNG，复用进程和可用的 GPU 设备资源。每次重新读取投影并构建场景，同一路径的文件更新后也会重新加载。进程不监听网络端口。
+
+```powershell
+.\tuff_dda_render.exe --serve --size 3840x2160 --ssaa 2 --transparent
+```
+
+标准输入和标准输出使用 UTF-8 JSON Lines。启动后先读一行 `{"type":"ready","protocol":1}`，表示可以接收任务。设备和材质按需初始化。诊断日志写入 stderr，调用方应继承或单独读取 stderr，避免与 stdout 混合。
+
+```jsonl
+{"id":"1","input":"建筑.litematic","output":"out/建筑.png"}
+{"id":"2","input":"机器.schem","output":"out/机器.png","width":1920,"height":1080,"ortho":true}
+{"type":"shutdown"}
+```
+
+- 每行最多 1 MiB。渲染请求可省略 `type` 或设为 `render`。`id` 为可选字符串，响应原样返回，省略时为 `null`。
+- `input` 和 `output` 必填。相对路径以进程工作目录为准。输出须为 `.png`，成功时替换同名文件。只接受可信调用方提供的路径。
+- 启动参数设置公共默认值，例如 `--backend cpu`、`--jar`。每次请求可单独覆盖 `width`、`height`、`ssaa`、`yaw`、`pitch`、`fov`、`ortho`、`transparent`、`entities`、`signs`、`rasterEntities`。覆盖只对当前请求有效。角度以度为单位，指定 `--camera` 时不能覆盖 yaw 和 pitch。
+- PNG 保存后返回一行 `type=result`、`ok=true` 的 JSON，包含 `id`、`output`、`width`、`height`、`device` 和 `timings`。计时字段为 `totalMs`、`loadMs`、`renderMs`、`pngMs`，分项不覆盖全部开销。
+- 失败时返回 `ok=false` 和 `error`，随后继续处理下一行。检查响应判断成功与否，旧文件可能仍然存在。关闭输入流即可正常退出，也可发送 `shutdown` 并读取确认行。
+
+Python 连续导出示例，脚本在安装目录运行。保持子进程和两个管道打开，就能随时提交新投影。
+
+```python
+import json
+import subprocess
+
+with subprocess.Popen(
+    [r".\tuff_dda_render.exe", "--serve", "--transparent"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+) as worker:
+    print(json.loads(worker.stdout.readline()))
+    for i, name in enumerate(["建筑", "机器"]):
+        job = {"id": str(i), "input": name + ".litematic", "output": name + ".png"}
+        print(json.dumps(job), file=worker.stdin, flush=True)
+        result = json.loads(worker.stdout.readline())
+        print(result["output"] if result["ok"] else result["error"])
+    worker.stdin.close()
+```
+
+
 ## 离线出图计时
 
 ```powershell

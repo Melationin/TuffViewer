@@ -103,7 +103,7 @@ namespace detail {
 
 class Parser {
 public:
-  explicit Parser(std::string_view src) : src_(src) {}
+  explicit Parser(std::string_view src, bool strict = false) : src_(src), strict_(strict) {}
 
   bool parseRoot(Value& out, std::string* err) {
     skipWs();
@@ -114,11 +114,13 @@ public:
       return false;
     }
     skipWs();
+    if (strict_ && pos_ != src_.size()) return fail("trailing JSON data");
     return true;
   }
 
 private:
   std::string_view src_;
+  bool strict_;
   size_t pos_ = 0;
   std::string err_;
 
@@ -187,6 +189,7 @@ private:
     const size_t fastStart = pos_;
     while (pos_ < src_.size()) {
       const char c = src_[pos_];
+      if (strict_ && static_cast<unsigned char>(c) < 32) return fail("control character in string");
       if (c == '"') {
         out.append(src_.substr(fastStart, pos_ - fastStart));
         ++pos_;
@@ -201,6 +204,7 @@ private:
 
     while (pos_ < src_.size()) {
       const char c = src_[pos_++];
+      if (strict_ && static_cast<unsigned char>(c) < 32) return fail("control character in string");
       if (c == '"') {
         return true;
       }
@@ -227,11 +231,12 @@ private:
               src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
             pos_ += 2;
             uint32_t lo = 0;
-            if (!parseHex4(lo)) {
+            if (!parseHex4(lo) || (strict_ && (lo < 0xdc00 || lo > 0xdfff))) {
               return fail("invalid surrogate pair");
             }
             cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
           }
+          if (strict_ && cp >= 0xd800 && cp <= 0xdfff) return fail("unpaired surrogate");
           appendUtf8(out, cp);
           break;
         }
@@ -252,12 +257,20 @@ private:
     if (res.ec != std::errc{} || res.ptr == begin) {
       return fail("invalid number");
     }
+    if (strict_) {
+      const char* first = begin + (*begin == '-');
+      if (*first < '0' || *first > '9' ||
+          (*first == '0' && first + 1 < res.ptr && first[1] >= '0' && first[1] <= '9'))
+        return fail("invalid number");
+      for (auto it = first; it < res.ptr; ++it)
+        if (*it == '.' && (it + 1 == res.ptr || it[1] < '0' || it[1] > '9')) return fail("invalid fraction");
+    }
     pos_ = static_cast<size_t>(res.ptr - src_.data());
     return true;
   }
 
   bool parseValue(Value& out, int depth) {
-    if (depth > 16384) {
+    if (depth > (strict_ ? 16 : 16384)) {
       return fail("JSON nesting depth exceeded");
     }
     skipWs();
@@ -363,9 +376,9 @@ private:
 
 } // namespace detail
 
-inline bool parse(std::string_view text, Value& out, std::string* error = nullptr) {
+inline bool parse(std::string_view text, Value& out, std::string* error = nullptr, bool strict = false) {
   out = Value{};
-  detail::Parser p(text);
+  detail::Parser p(text, strict);
   return p.parseRoot(out, error);
 }
 
